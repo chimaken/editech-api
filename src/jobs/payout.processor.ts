@@ -3,6 +3,8 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import type { Job } from 'bullmq';
 import { QUEUE_NAMES, JOB_NAMES } from '../modules/queue/queue.constants.js';
 import { PrismaService } from '../modules/prisma/prisma.service.js';
+import { LearnerService } from '../modules/learner/learner.service.js';
+import { paystackClient } from '../common/clients/paystack.client.js';
 
 export interface PaymentWebhookJobPayload {
   provider: 'paystack' | 'stripe';
@@ -16,7 +18,10 @@ export interface PaymentWebhookJobPayload {
 export class PayoutProcessor extends WorkerHost {
   private readonly logger = new Logger(PayoutProcessor.name);
 
-  constructor(private readonly prisma: PrismaService) {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly learnerService: LearnerService,
+  ) {
     super();
   }
 
@@ -28,12 +33,67 @@ export class PayoutProcessor extends WorkerHost {
     );
 
     if (job.name === JOB_NAMES.PAYMENTS.PROCESS_WEBHOOK) {
-      const { provider, event, reference } = job.data;
-      this.logger.log(
-        `Executing asynchronous webhook processing for ${provider} [${event}] ref: ${reference}`,
+      const { provider, event, data } = job.data;
+
+      // Keep existing Stripe webhook handling unchanged.
+      if (provider === 'stripe') {
+        this.logger.log(`Stripe webhook received: ${event}`);
+        return { processed: true, provider, event };
+      }
+
+      if (event !== 'charge.success') {
+        this.logger.log(`Ignoring Paystack event: ${event}`);
+        return { processed: true, ignored: true, event };
+      }
+
+      const reference =
+        job.data.reference ??
+        (typeof data.reference === 'string' ? data.reference : undefined);
+
+      if (!reference) {
+        throw new Error('Paystack webhook is missing its transaction reference.');
+      }
+
+      const transaction = await this.prisma.transaction.findUnique({
+        where: { providerRef: reference },
+      });
+
+      if (!transaction || transaction.paymentProvider !== 'PAYSTACK') {
+        throw new Error(`Paystack transaction not found: ${reference}`);
+      }
+
+      if (!transaction.courseId) {
+        throw new Error(`Transaction ${reference} has no associated course.`);
+      }
+
+      // Never trust the webhook payload alone. Verify directly with Paystack.
+      const verified = await paystackClient.verifyTransaction(reference);
+
+      if (
+        verified.status !== 'success' ||
+        verified.reference !== reference ||
+        verified.currency !== 'NGN' ||
+        verified.amount !== Math.round(Number(transaction.amount) * 100)
+      ) {
+        throw new Error(
+          `Paystack verification failed or payment details do not match: ${reference}`,
+        );
+      }
+
+      await this.prisma.transaction.update({
+        where: { providerRef: reference },
+        data: { status: 'SUCCESS' },
+      });
+
+      // The enrollment service is idempotent: existing enrollments are returned
+      // without incrementing course or instructor student counts again.
+      await this.learnerService.enrollInCourse(
+        transaction.learnerId,
+        transaction.courseId,
       );
 
-      // Phase 14 Flow A: Asynchronous order confirmation, enrollment, and XP award
+      this.logger.log(`Payment verified and learner enrolled: ${reference}`);
+
       return {
         processed: true,
         provider,

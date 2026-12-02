@@ -1,10 +1,17 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  BadRequestException,
+  NotFoundException,
+  ConflictException,
+} from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
 import { QUEUE_NAMES, JOB_NAMES } from '../queue/queue.constants.js';
 import { paystackClient } from '../../common/clients/paystack.client.js';
 import { stripeClient } from '../../common/clients/stripe.client.js';
 import type { PaymentWebhookJobPayload } from '../../jobs/payout.processor.js';
+import { PrismaService } from '../prisma/prisma.service.js';
 
 @Injectable()
 export class PaymentsService {
@@ -13,15 +20,13 @@ export class PaymentsService {
   constructor(
     @InjectQueue(QUEUE_NAMES.PAYMENTS)
     private readonly paymentsQueue: Queue<PaymentWebhookJobPayload>,
+    private readonly prisma: PrismaService,
   ) {}
 
   getHealth() {
     return { status: 'ok', module: 'payments' };
   }
 
-  /**
-   * Phase 14 Flow A: Synchronous checkout initiation (<1s)
-   */
   async initiatePayment(params: {
     userId: string;
     courseId: string;
@@ -34,58 +39,118 @@ export class PaymentsService {
     );
 
     if (params.currency === 'NGN') {
-      const reference = `cd_${Date.now()}_${Math.random().toString(36).substring(7)}`;
+      const course = await this.prisma.course.findFirst({
+        where: {
+          id: params.courseId,
+          status: 'PUBLISHED',
+          deletedAt: null,
+        },
+        select: {
+          id: true,
+          price: true,
+          isFree: true,
+          instructorId: true,
+          enrolments: {
+            where: { learnerId: params.userId },
+            select: { id: true },
+            take: 1,
+          },
+        },
+      });
+
+      if (!course) {
+        throw new NotFoundException('Published course not found.');
+      }
+
+      if (course.enrolments.length > 0) {
+        throw new ConflictException('You are already enrolled in this course.');
+      }
+
+      const coursePrice = Number(course.price);
+
+      if (course.isFree || coursePrice <= 0) {
+        throw new BadRequestException(
+          'This course does not require payment.',
+        );
+      }
+
+      const amountInKobo = Math.round(coursePrice * 100);
+
+      if (!Number.isSafeInteger(amountInKobo) || amountInKobo <= 0) {
+        throw new BadRequestException('Invalid course price.');
+      }
+
+      const reference = `cd_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+
+      await this.prisma.transaction.create({
+        data: {
+          learnerId: params.userId,
+          courseId: course.id,
+          instructorId: course.instructorId,
+          amount: course.price,
+          platformFee: 0,
+          instructorShare: course.price,
+          currency: 'NGN',
+          paymentProvider: 'PAYSTACK',
+          providerRef: reference,
+          status: 'PENDING',
+        },
+      });
+
       try {
         const paystackRes = await paystackClient.initializeTransaction({
           email: params.email,
-          amount: params.amount * 100, // kobo
+          amount: amountInKobo,
           reference,
         });
+
         return {
           provider: 'paystack',
           checkoutUrl: paystackRes.authorization_url,
           reference: paystackRes.reference,
         };
       } catch (err) {
-        this.logger.warn(
-          `Paystack stub fallback: ${err instanceof Error ? err.message : String(err)}`,
-        );
-        return {
-          provider: 'paystack',
-          checkoutUrl: `https://checkout.paystack.com/stub_${reference}`,
-          reference,
-          mode: 'stub',
-        };
-      }
-    } else {
-      try {
-        const stripeRes = await stripeClient.createCheckoutSession({
-          amount: params.amount,
-          currency: 'usd',
-          courseId: params.courseId,
+        await this.prisma.transaction.update({
+          where: { providerRef: reference },
+          data: { status: 'FAILED' },
         });
-        return {
-          provider: 'stripe',
-          checkoutUrl: stripeRes.url,
-        };
-      } catch (err) {
-        this.logger.warn(
-          `Stripe stub fallback: ${err instanceof Error ? err.message : String(err)}`,
+
+        this.logger.error(
+          `Paystack initialization failed: ${err instanceof Error ? err.message : String(err)}`,
         );
-        return {
-          provider: 'stripe',
-          checkoutUrl: `https://checkout.stripe.com/pay/stub_${params.courseId}`,
-          mode: 'stub',
-        };
+
+        throw err;
       }
+    }
+
+    // Existing Stripe flow intentionally left unchanged.
+    try {
+      const stripeRes = await stripeClient.createCheckoutSession({
+        amount: params.amount,
+        currency: 'usd',
+        courseId: params.courseId,
+      });
+
+      return {
+        provider: 'stripe',
+        checkoutUrl: stripeRes.url,
+      };
+    } catch (err) {
+      this.logger.warn(
+        `Stripe stub fallback: ${err instanceof Error ? err.message : String(err)}`,
+      );
+
+      return {
+        provider: 'stripe',
+        checkoutUrl: `https://checkout.stripe.com/pay/stub_${params.courseId}`,
+        mode: 'stub',
+      };
     }
   }
 
-  /**
-   * Phase 14 Flow A: Asynchronous webhook acknowledgement and queuing (<200ms ACK)
-   */
   async queueWebhook(payload: PaymentWebhookJobPayload) {
     this.logger.log(`Enqueuing payment webhook from ${payload.provider}`);
+
     try {
       await this.paymentsQueue.add(
         JOB_NAMES.PAYMENTS.PROCESS_WEBHOOK,
@@ -100,13 +165,16 @@ export class PaymentsService {
           removeOnFail: 50,
         },
       );
+
       return { received: true, queued: true };
     } catch (err) {
-      this.logger.warn(
-        `Failed to enqueue payment webhook (Redis offline / degraded): ${err instanceof Error ? err.message : String(err)}`,
+      this.logger.error(
+        `Failed to enqueue payment webhook: ${err instanceof Error ? err.message : String(err)}`,
       );
-      // Return received: true so Paystack/Stripe does not flood webhook retries when Redis is temporarily offline
-      return { received: true, queued: false, mode: 'fallback' };
+
+      // Do not acknowledge a webhook that was not queued.
+      // Paystack can retry when the endpoint returns an error.
+      throw err;
     }
   }
 }

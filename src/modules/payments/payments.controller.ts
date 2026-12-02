@@ -88,16 +88,28 @@ export class PaymentsController {
     @Headers('x-paystack-signature') signature?: string,
   ) {
     const secret = process.env.PAYSTACK_SECRET_KEY;
-    if (secret && !secret.includes('placeholder')) {
-      const payload = req.rawBody || JSON.stringify(req.body);
-      const hash = crypto
-        .createHmac('sha512', secret)
-        .update(payload)
-        .digest('hex');
 
-      if (hash !== signature) {
-        throw new BadRequestException('INVALID_PAYSTACK_SIGNATURE');
-      }
+    if (!secret || secret.includes('placeholder')) {
+      throw new BadRequestException('PAYSTACK_WEBHOOK_SECRET_NOT_CONFIGURED');
+    }
+
+    if (!signature || !/^[a-fA-F0-9]{128}$/.test(signature)) {
+      throw new BadRequestException('INVALID_PAYSTACK_SIGNATURE');
+    }
+
+    const payload = req.rawBody ?? JSON.stringify(req.body);
+    const expectedHash = crypto
+      .createHmac('sha512', secret)
+      .update(payload)
+      .digest();
+
+    const receivedHash = Buffer.from(signature, 'hex');
+
+    if (
+      receivedHash.length !== expectedHash.length ||
+      !crypto.timingSafeEqual(expectedHash, receivedHash)
+    ) {
+      throw new BadRequestException('INVALID_PAYSTACK_SIGNATURE');
     }
 
     const body = (req.body ?? {}) as PaystackWebhookPayload;
