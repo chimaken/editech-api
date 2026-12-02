@@ -12,12 +12,16 @@ import {
   Role,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { S3Service } from '../s3/s3.service.js';
 
 @Injectable()
 export class LearnerService {
   private readonly logger = new Logger(LearnerService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly s3Service: S3Service,
+  ) {}
 
   getHealth() {
     return { status: 'ok', module: 'learner' };
@@ -317,6 +321,87 @@ export class LearnerService {
       enrolledAt: enrolment.enrolledAt,
       completedAt: enrolment.completedAt,
       course: enrolment.course,
+    };
+  }
+
+  /**
+   * SCRUM-36 AC #3: Retrieve downloadable supporting materials (PDF / slides) for a lesson
+   * for enrolled learners, preview lessons, course instructors, or admins.
+   */
+  async getLessonMaterials(learnerId: string, role: Role, lessonId: string) {
+    const lesson = await this.prisma.lesson.findUnique({
+      where: { id: lessonId },
+      include: {
+        course: {
+          include: {
+            instructor: true,
+          },
+        },
+        materials: {
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+    });
+
+    if (!lesson || lesson.deletedAt !== null) {
+      throw new NotFoundException({
+        code: 'LESSON_NOT_FOUND',
+        message: `Lesson '${lessonId}' not found`,
+      });
+    }
+
+    const isOwnerOrAdmin =
+      role === Role.ADMIN || lesson.course.instructor.userId === learnerId;
+
+    if (!isOwnerOrAdmin && !lesson.isPreview) {
+      const enrolment = await this.prisma.enrolment.findUnique({
+        where: {
+          learnerId_courseId: {
+            learnerId,
+            courseId: lesson.courseId,
+          },
+        },
+      });
+
+      if (
+        !enrolment ||
+        (enrolment.status !== EnrolmentStatus.ACTIVE &&
+          enrolment.status !== EnrolmentStatus.COMPLETED)
+      ) {
+        throw new ForbiddenException({
+          code: 'ENROLMENT_REQUIRED',
+          message:
+            'You must be enrolled in this course to access lesson materials',
+        });
+      }
+    }
+
+    const items = await Promise.all(
+      lesson.materials.map(async (m) => {
+        let downloadUrl = m.fileUrl;
+        if (this.s3Service.isConfigured()) {
+          downloadUrl = await this.s3Service.getDownloadPresignedUrl(
+            m.fileKey,
+            m.fileName,
+          );
+        }
+
+        return {
+          id: m.id,
+          title: m.title,
+          fileName: m.fileName,
+          mimeType: m.mimeType,
+          fileSize: m.fileSize,
+          viewUrl: m.fileUrl,
+          downloadUrl,
+          createdAt: m.createdAt,
+        };
+      }),
+    );
+
+    return {
+      lessonId: lesson.id,
+      materials: items,
     };
   }
 }

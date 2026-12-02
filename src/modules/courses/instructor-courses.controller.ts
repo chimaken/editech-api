@@ -1,5 +1,6 @@
 import {
   Controller,
+  Get,
   Post,
   Patch,
   Delete,
@@ -30,6 +31,48 @@ import { CreateLessonDto } from './dto/create-lesson.dto.js';
 @Controller('instructor')
 export class InstructorCoursesController {
   constructor(private readonly coursesService: CoursesService) {}
+
+  @Get('courses')
+  @ApiOperation({
+    summary: 'List all courses authored by the authenticated instructor',
+  })
+  @ApiResponse({ status: 200, description: 'Instructor courses list returned' })
+  async listInstructorCourses(@CurrentUser() user: AuthenticatedUser) {
+    return this.coursesService.listInstructorCourses(user.id);
+  }
+
+  @Get('courses/:id')
+  @ApiOperation({
+    summary:
+      'Get full editable course detail (sections, lessons, media status, materials, quizzes)',
+  })
+  @ApiResponse({ status: 200, description: 'Course detail returned' })
+  @ApiResponse({ status: 403, description: 'NOT_COURSE_OWNER' })
+  @ApiResponse({ status: 404, description: 'COURSE_NOT_FOUND' })
+  async getInstructorCourseById(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.coursesService.getInstructorCourseById(id, user.id);
+  }
+
+  @Get('courses/:id/preview')
+  @ApiOperation({
+    summary:
+      'Preview a course (including unpublished DRAFT/PENDING) as a learner (SCRUM-38)',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Learner-facing course preview returned',
+  })
+  @ApiResponse({ status: 403, description: 'NOT_COURSE_OWNER' })
+  @ApiResponse({ status: 404, description: 'COURSE_NOT_FOUND' })
+  async previewCourseAsLearner(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.coursesService.previewCourseAsLearner(id, user.id);
+  }
 
   @Post('courses')
   @HttpCode(HttpStatus.CREATED)

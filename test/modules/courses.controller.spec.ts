@@ -4,6 +4,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { Role, UserStatus } from '@prisma/client';
 import { CoursesController } from '../../src/modules/courses/courses.controller.js';
 import { CategoriesController } from '../../src/modules/courses/categories.controller.js';
+import { InstructorCoursesController } from '../../src/modules/courses/instructor-courses.controller.js';
 import { CoursesService } from '../../src/modules/courses/courses.service.js';
 import { PrismaService } from '../../src/modules/prisma/prisma.service.js';
 import type { AuthenticatedUser } from '../../src/common/decorators/current-user.decorator.js';
@@ -11,6 +12,7 @@ import type { AuthenticatedUser } from '../../src/common/decorators/current-user
 describe('CoursesController', () => {
   let controller: CoursesController;
   let categoriesController: CategoriesController;
+  let instructorCoursesController: InstructorCoursesController;
   let service: CoursesService;
 
   const mockUser: AuthenticatedUser = {
@@ -48,7 +50,11 @@ describe('CoursesController', () => {
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
-      controllers: [CoursesController, CategoriesController],
+      controllers: [
+        CoursesController,
+        CategoriesController,
+        InstructorCoursesController,
+      ],
       providers: [
         {
           provide: CoursesService,
@@ -109,6 +115,17 @@ describe('CoursesController', () => {
                 reviewText: 'Great course!',
                 createdAt: new Date(),
               }),
+            listInstructorCourses: jest
+              .fn<(...args: unknown[]) => Promise<unknown>>()
+              .mockResolvedValue([mockCourseListItem]),
+            previewCourseAsLearner: jest
+              .fn<(...args: unknown[]) => Promise<unknown>>()
+              .mockResolvedValue({
+                ...mockCourseListItem,
+                status: 'DRAFT',
+                isPreviewMode: true,
+                curriculum: [],
+              }),
           },
         },
         {
@@ -121,6 +138,9 @@ describe('CoursesController', () => {
     controller = module.get<CoursesController>(CoursesController);
     categoriesController =
       module.get<CategoriesController>(CategoriesController);
+    instructorCoursesController = module.get<InstructorCoursesController>(
+      InstructorCoursesController,
+    );
     service = module.get<CoursesService>(CoursesService);
   });
 
@@ -173,5 +193,17 @@ describe('CoursesController', () => {
     const result = await categoriesController.getCategories();
     expect(result).toEqual([{ name: 'PRODUCT_MANAGEMENT', courseCount: 5 }]);
     expect(service.getCategories).toHaveBeenCalled();
+  });
+
+  it('should preview an unpublished draft course as a learner (SCRUM-38)', async () => {
+    const result = await instructorCoursesController.previewCourseAsLearner(
+      'course-1',
+      mockUser,
+    );
+    expect(result).toHaveProperty('isPreviewMode', true);
+    expect(service.previewCourseAsLearner).toHaveBeenCalledWith(
+      'course-1',
+      mockUser.id,
+    );
   });
 });

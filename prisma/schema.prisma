@@ -1,6 +1,6 @@
 // Prisma Schema for Createch Digital Solutions
 // AI-Powered Learning Marketplace
-// Phase 13: Database Design (Consolidated 22 Tables across 7 Domains)
+// Phase 13 + Sprint 4: Database Design (23 Tables across 7 Domains)
 
 generator client {
   provider = "prisma-client-js"
@@ -62,6 +62,15 @@ enum LessonType {
   VIDEO
   TEXT
   QUIZ
+}
+
+enum VideoProcessingStatus {
+  IDLE
+  UPLOADING
+  QUEUED
+  PROCESSING
+  READY
+  FAILED
 }
 
 enum EnrolmentStatus {
@@ -269,25 +278,29 @@ model CourseSection {
 }
 
 model Lesson {
-  id            String     @id @default(uuid(7))
-  sectionId     String     @map("section_id")
-  courseId      String     @map("course_id")
-  title         String
-  position      Int
-  type          LessonType @default(VIDEO)
-  videoUrl      String?    @map("video_url")
-  videoDuration Int?       @map("video_duration")
-  content       String?
-  isPreview     Boolean    @default(false) @map("is_preview")
-  isPublished   Boolean    @default(true) @map("is_published")
-  deletedAt     DateTime?  @map("deleted_at")
-  createdAt     DateTime   @default(now()) @map("created_at")
-  updatedAt     DateTime   @updatedAt @map("updated_at")
+  id             String                @id @default(uuid(7))
+  sectionId      String                @map("section_id")
+  courseId       String                @map("course_id")
+  title          String
+  position       Int
+  type           LessonType            @default(VIDEO)
+  videoUrl       String?               @map("video_url")
+  videoDuration  Int?                  @map("video_duration")
+  videoStatus    VideoProcessingStatus @default(IDLE) @map("video_status")
+  videoQualities Json?                 @map("video_qualities")
+  videoError     String?               @map("video_error")
+  content        String?
+  isPreview      Boolean               @default(false) @map("is_preview")
+  isPublished    Boolean               @default(true) @map("is_published")
+  deletedAt      DateTime?             @map("deleted_at")
+  createdAt      DateTime              @default(now()) @map("created_at")
+  updatedAt      DateTime              @updatedAt @map("updated_at")
 
   // Relations
   section          CourseSection     @relation(fields: [sectionId], references: [id], onDelete: Cascade)
   course           Course            @relation(fields: [courseId], references: [id], onDelete: Cascade)
   quizzes          Quiz[]
+  materials        LessonMaterial[]
   lessonProgress   LessonProgress[]
   learnerNotes     LearnerNote[]
   offlineDownloads OfflineDownload[]
@@ -296,6 +309,24 @@ model Lesson {
   @@index([courseId], map: "idx_lessons_course_id")
   @@index([sectionId], map: "idx_lessons_section_id")
   @@map("lessons")
+}
+
+model LessonMaterial {
+  id        String   @id @default(uuid(7))
+  lessonId  String   @map("lesson_id")
+  title     String
+  fileName  String   @map("file_name")
+  fileKey   String   @map("file_key")
+  fileUrl   String   @map("file_url")
+  mimeType  String   @map("mime_type")
+  fileSize  Int?     @map("file_size")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  // Relations
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+
+  @@index([lessonId], map: "idx_lesson_materials_lesson_id")
+  @@map("lesson_materials")
 }
 
 model CourseReview {
@@ -419,13 +450,15 @@ model Quiz {
 }
 
 model QuizQuestion {
-  id           String    @id @default(uuid(7))
-  quizId       String    @map("quiz_id")
-  questionText String    @map("question_text")
-  options      Json
-  position     Int?
-  deletedAt    DateTime? @map("deleted_at")
-  createdAt    DateTime  @default(now()) @map("created_at")
+  id                 String    @id @default(uuid(7))
+  quizId             String    @map("quiz_id")
+  questionText       String    @map("question_text")
+  options            Json
+  correctOptionIndex Int       @default(0) @map("correct_option_index")
+  explanation        String?
+  position           Int?
+  deletedAt          DateTime? @map("deleted_at")
+  createdAt          DateTime  @default(now()) @map("created_at")
 
   // Relations
   quiz Quiz @relation(fields: [quizId], references: [id], onDelete: Cascade)

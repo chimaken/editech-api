@@ -73,6 +73,20 @@ describe('LearnerController', () => {
     ]),
     getEnrolmentByCourse: jest.fn(async () => mockEnrolmentResponse.enrolment),
     enrollInCourse: jest.fn(async () => mockEnrolmentResponse),
+    getLessonMaterials: jest.fn(async () => ({
+      lessonId: 'lesson-1',
+      materials: [
+        {
+          id: 'mat-1',
+          title: 'Lesson Slides',
+          fileName: 'slides.pdf',
+          mimeType: 'application/pdf',
+          fileSize: 2048,
+          viewUrl: 'https://pub.r2.dev/slides.pdf',
+          downloadUrl: 'https://pub.r2.dev/slides.pdf',
+        },
+      ],
+    })),
   };
 
   beforeEach(async () => {
@@ -145,5 +159,16 @@ describe('LearnerController', () => {
       mockUser.role,
     );
     expect(result.message).toBe('Enrolled successfully');
+  });
+
+  it('should return supporting materials for a lesson (SCRUM-36)', async () => {
+    const result = await controller.getLessonMaterials('lesson-1', mockUser);
+    expect(service.getLessonMaterials).toHaveBeenCalledWith(
+      mockUser.id,
+      mockUser.role,
+      'lesson-1',
+    );
+    expect(result.materials).toHaveLength(1);
+    expect(result.materials[0]?.fileName).toBe('slides.pdf');
   });
 });

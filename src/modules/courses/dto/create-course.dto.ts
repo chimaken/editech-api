@@ -3,6 +3,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsNumber,
+  IsBoolean,
   Min,
   IsEnum,
   IsArray,
@@ -39,11 +40,24 @@ export class CreateCourseDto {
   @IsOptional()
   outcomeTag?: OutcomeTag;
 
-  @ApiPropertyOptional({ example: 8000, description: 'Price in NGN' })
+  @ApiPropertyOptional({
+    example: 8000,
+    description:
+      'Price in NGN (0 for free, or within allowed platform range 1,000–5,000,000 NGN)',
+  })
   @IsNumber()
   @Min(0)
   @IsOptional()
   price?: number;
+
+  @ApiPropertyOptional({
+    example: false,
+    description:
+      'Offer this course for free (when true, sets price to 0 and uses free enrolment path)',
+  })
+  @IsBoolean()
+  @IsOptional()
+  isFree?: boolean;
 
   @ApiPropertyOptional({
     example: 'https://cdn.createch.io/thumbnails/pm-101.jpg',

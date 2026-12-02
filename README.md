@@ -86,10 +86,11 @@ Once the API contracts stabilize, schemas will be exported and published as an i
 
 ---
 
-## What is NOT Built Yet (MVP Scope)
-The following are deferred until Phase 6+ PRD implementation:
-- AI Course Builder logic & curriculum generation pipelines (stub client wrappers only)
-- AI Tutor live streaming responses (stub client wrappers only)
-- Payment charges & webhook processing for Paystack and Stripe (stub client wrappers only)
-- Gamification XP badges, quizzes grading, and PDF certificate generation
-- Community forum discussion threads & moderation
+## Current Implementation Status
+- **Auth & RBAC**: Clerk JWT verification, webhook provisioning, and `@Roles()` guards.
+- **Catalogue & Search**: Published courses, categories, featured courses, reviews, and Meilisearch full-text search.
+- **Learner Tracking**: Course enrolment (`POST /learner/courses/:courseId/enroll`), enrolled course retrieval (`GET /learner/enrolments`), and lesson material downloads (`GET /learner/lessons/:lessonId/materials`).
+- **Instructor Portal**: Course CRUD, draft preview (`GET /instructor/courses/:id/preview`), Naira pricing validation, revenue/payouts/analytics dashboards, Cloudflare R2 presigned video & material uploads, and BullMQ FFmpeg HLS transcoding.
+- **AI & Assessments**: Gemini 2.5 Flash via Vercel AI SDK (`POST /ai/course-scaffold` with Nigerian PM/UI-UX templates, `POST /ai/lessons/:lessonId/quiz` for 5–10 MCQs, `POST /ai/tutor/chat` Aria streaming, daily `AiUsage` rate limiting) and quiz authoring/persistence (`PUT/GET/DELETE /quizzes/*`).
+- **Payments**: Paystack NGN checkout initialization, HMAC-SHA512 webhook verification, and asynchronous enrolment via BullMQ.
+- **Deferred (Next Sprints)**: Lesson watch-time progress heartbeats & completion recalculation, learner quiz grading/XP awards, PDF certificate generation, Stripe USD live webhooks, and community forum moderation.

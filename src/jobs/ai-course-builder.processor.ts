@@ -118,6 +118,8 @@ export class AiCourseBuilderProcessor extends WorkerHost {
                     quizId: quiz.id,
                     questionText: q.questionText,
                     options: q.options,
+                    correctOptionIndex: q.correctOptionIndex,
+                    explanation: q.explanation ?? null,
                     position: qIndex + 1,
                   },
                 });
