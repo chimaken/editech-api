@@ -393,6 +393,11 @@ export class CoursesService {
                 deletedAt: null,
               },
               orderBy: { position: 'asc' },
+              include: {
+                materials: {
+                  orderBy: { createdAt: 'asc' },
+                },
+              },
             },
           },
         },
@@ -441,15 +446,34 @@ export class CoursesService {
       id: section.id,
       title: section.title,
       position: section.position,
-      lessons: section.lessons.map((lesson) => ({
-        id: lesson.id,
-        title: lesson.title,
-        position: lesson.position,
-        type: lesson.type,
-        duration: lesson.videoDuration || 0,
-        isPreview: lesson.isPreview,
-        isLocked: !lesson.isPreview && !learnerEnrolment,
-      })),
+      lessons: section.lessons.map((lesson) => {
+        const isLocked = !lesson.isPreview && !learnerEnrolment;
+        return {
+          id: lesson.id,
+          title: lesson.title,
+          position: lesson.position,
+          type: lesson.type,
+          duration: lesson.videoDuration || 0,
+          isPreview: lesson.isPreview,
+          isLocked,
+          ...(!isLocked
+            ? {
+                videoUrl: lesson.videoUrl,
+                videoStatus: lesson.videoStatus,
+                videoQualities: lesson.videoQualities,
+                content: lesson.content,
+                materials: (lesson.materials ?? []).map((m) => ({
+                  id: m.id,
+                  title: m.title,
+                  fileName: m.fileName,
+                  fileUrl: m.fileUrl,
+                  mimeType: m.mimeType,
+                  fileSize: m.fileSize,
+                })),
+              }
+            : {}),
+        };
+      }),
     }));
 
     const instructorName =
@@ -461,6 +485,8 @@ export class CoursesService {
       title: course.title,
       slug: course.slug,
       description: course.description,
+      thumbnailUrl: course.thumbnailUrl,
+      tags: course.tags,
       level: course.level,
       category: course.category,
       outcomeTag: course.outcomeTag,
@@ -712,20 +738,319 @@ export class CoursesService {
     return profile;
   }
 
+  private static readonly MIN_PAID_PRICE_NGN = 1000;
+  private static readonly MAX_PAID_PRICE_NGN = 5000000;
+
+  /**
+   * SCRUM-38: Validate Naira pricing range (0 for free, or 1,000–5,000,000 NGN)
+   */
+  private validatePricing(
+    price?: number,
+    isFree?: boolean,
+  ): { price: number; isFree: boolean } | null {
+    if (isFree === true) {
+      return { price: 0, isFree: true };
+    }
+
+    if (price === undefined) {
+      if (isFree === false) {
+        throw new UnprocessableEntityException({
+          code: 'PRICE_BELOW_MINIMUM',
+          message: `Paid courses must have a price between NGN ${CoursesService.MIN_PAID_PRICE_NGN.toLocaleString()} and NGN ${CoursesService.MAX_PAID_PRICE_NGN.toLocaleString()}.`,
+        });
+      }
+      return null;
+    }
+
+    if (price === 0) {
+      return { price: 0, isFree: true };
+    }
+
+    if (price < CoursesService.MIN_PAID_PRICE_NGN) {
+      throw new UnprocessableEntityException({
+        code: 'PRICE_BELOW_MINIMUM',
+        message: `Course price must be at least NGN ${CoursesService.MIN_PAID_PRICE_NGN.toLocaleString()} or set to 0 for free courses.`,
+      });
+    }
+
+    if (price > CoursesService.MAX_PAID_PRICE_NGN) {
+      throw new UnprocessableEntityException({
+        code: 'PRICE_ABOVE_MAXIMUM',
+        message: `Course price cannot exceed NGN ${CoursesService.MAX_PAID_PRICE_NGN.toLocaleString()}.`,
+      });
+    }
+
+    return { price, isFree: false };
+  }
+
+  /**
+   * 6.0 GET /api/v1/instructor/courses - List all courses authored by instructor
+   */
+  async listInstructorCourses(userId: string) {
+    const instructor = await this.getInstructorProfileOrThrow(userId);
+
+    const courses = await this.prisma.course.findMany({
+      where: {
+        instructorId: instructor.id,
+        deletedAt: null,
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    return courses.map((course) => ({
+      id: course.id,
+      title: course.title,
+      slug: course.slug,
+      description: course.description,
+      thumbnailUrl: course.thumbnailUrl,
+      level: course.level,
+      category: course.category,
+      outcomeTag: course.outcomeTag,
+      tags: course.tags,
+      price: Number(course.price),
+      isFree: course.isFree,
+      status: course.status,
+      totalLessons: course.totalLessons,
+      totalDuration: course.totalDuration,
+      enrolmentCount: course.enrolmentCount,
+      averageRating: Number(course.averageRating),
+      reviewCount: course.reviewCount,
+      publishedAt: course.publishedAt,
+      createdAt: course.createdAt,
+      updatedAt: course.updatedAt,
+    }));
+  }
+
+  /**
+   * 6.0b GET /api/v1/instructor/courses/:id - Full editable course detail for instructor
+   */
+  async getInstructorCourseById(courseId: string, userId: string) {
+    const instructor = await this.getInstructorProfileOrThrow(userId);
+
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+      include: {
+        sections: {
+          orderBy: { position: 'asc' },
+          include: {
+            lessons: {
+              where: { deletedAt: null },
+              orderBy: { position: 'asc' },
+              include: {
+                materials: {
+                  orderBy: { createdAt: 'asc' },
+                },
+                quizzes: {
+                  where: { deletedAt: null },
+                  include: {
+                    _count: {
+                      select: {
+                        questions: { where: { deletedAt: null } },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!course || course.deletedAt !== null) {
+      throw new NotFoundException({
+        code: 'COURSE_NOT_FOUND',
+        message: 'Course not found',
+      });
+    }
+
+    if (course.instructorId !== instructor.id) {
+      throw new ForbiddenException({
+        code: 'NOT_COURSE_OWNER',
+        message: 'You are not the owner of this course',
+      });
+    }
+
+    return {
+      id: course.id,
+      title: course.title,
+      slug: course.slug,
+      description: course.description,
+      thumbnailUrl: course.thumbnailUrl,
+      level: course.level,
+      category: course.category,
+      outcomeTag: course.outcomeTag,
+      tags: course.tags,
+      price: Number(course.price),
+      isFree: course.isFree,
+      status: course.status,
+      totalLessons: course.totalLessons,
+      totalDuration: course.totalDuration,
+      enrolmentCount: course.enrolmentCount,
+      averageRating: Number(course.averageRating),
+      reviewCount: course.reviewCount,
+      sections: course.sections.map((section) => ({
+        id: section.id,
+        title: section.title,
+        position: section.position,
+        lessons: section.lessons.map((lesson) => ({
+          id: lesson.id,
+          title: lesson.title,
+          position: lesson.position,
+          type: lesson.type,
+          videoUrl: lesson.videoUrl,
+          videoDuration: lesson.videoDuration || 0,
+          videoStatus: lesson.videoStatus,
+          videoQualities: lesson.videoQualities,
+          videoError: lesson.videoError,
+          content: lesson.content,
+          isPreview: lesson.isPreview,
+          isPublished: lesson.isPublished,
+          materials: lesson.materials.map((m) => ({
+            id: m.id,
+            title: m.title,
+            fileName: m.fileName,
+            fileUrl: m.fileUrl,
+            mimeType: m.mimeType,
+            fileSize: m.fileSize,
+          })),
+          quiz: lesson.quizzes[0]
+            ? {
+                id: lesson.quizzes[0].id,
+                title: lesson.quizzes[0].title,
+                passMark: lesson.quizzes[0].passMark,
+                questionsCount: lesson.quizzes[0]._count.questions,
+              }
+            : null,
+        })),
+      })),
+    };
+  }
+
+  /**
+   * SCRUM-38: GET /api/v1/instructor/courses/:id/preview
+   * Preview any owned course (including DRAFT / PENDING) in the exact learner course detail shape.
+   */
+  async previewCourseAsLearner(courseId: string, userId: string) {
+    const instructor = await this.getInstructorProfileOrThrow(userId);
+
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+      include: {
+        instructor: {
+          include: {
+            user: {
+              select: {
+                firstName: true,
+                lastName: true,
+                avatarUrl: true,
+              },
+            },
+          },
+        },
+        sections: {
+          orderBy: { position: 'asc' },
+          include: {
+            lessons: {
+              where: { deletedAt: null },
+              orderBy: { position: 'asc' },
+              include: {
+                materials: {
+                  orderBy: { createdAt: 'asc' },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!course || course.deletedAt !== null) {
+      throw new NotFoundException({
+        code: 'COURSE_NOT_FOUND',
+        message: 'Course not found',
+      });
+    }
+
+    if (course.instructorId !== instructor.id) {
+      throw new ForbiddenException({
+        code: 'NOT_COURSE_OWNER',
+        message: 'You are not the owner of this course',
+      });
+    }
+
+    const instructorName =
+      `${course.instructor.user.firstName} ${course.instructor.user.lastName}`.trim() ||
+      'Instructor';
+
+    return {
+      id: course.id,
+      title: course.title,
+      slug: course.slug,
+      status: course.status,
+      isPreviewMode: true,
+      description: course.description,
+      thumbnailUrl: course.thumbnailUrl,
+      tags: course.tags,
+      level: course.level,
+      category: course.category,
+      outcomeTag: course.outcomeTag,
+      price: Number(course.price),
+      isFree: course.isFree,
+      enrolmentPath: course.isFree ? 'FREE' : 'PAID',
+      averageRating: Number(course.averageRating),
+      reviewCount: course.reviewCount,
+      enrolmentCount: course.enrolmentCount,
+      totalLessons: course.totalLessons,
+      totalDuration: course.totalDuration,
+      instructor: {
+        id: course.instructor.id,
+        name: instructorName,
+        bio: course.instructor.bio,
+        avatarUrl: course.instructor.user.avatarUrl,
+        totalStudents: course.instructor.totalStudents,
+        averageRating: Number(course.instructor.averageRating),
+      },
+      curriculum: course.sections.map((section) => ({
+        id: section.id,
+        title: section.title,
+        position: section.position,
+        lessons: section.lessons.map((lesson) => ({
+          id: lesson.id,
+          title: lesson.title,
+          position: lesson.position,
+          type: lesson.type,
+          duration: lesson.videoDuration || 0,
+          isPreview: lesson.isPreview,
+          isLocked: false,
+          videoUrl: lesson.videoUrl,
+          videoStatus: lesson.videoStatus,
+          videoQualities: lesson.videoQualities,
+          content: lesson.content,
+          materials: lesson.materials.map((m) => ({
+            id: m.id,
+            title: m.title,
+            fileName: m.fileName,
+            fileUrl: m.fileUrl,
+            mimeType: m.mimeType,
+            fileSize: m.fileSize,
+          })),
+        })),
+      })),
+      learnerEnrolment: null,
+    };
+  }
+
   /**
    * 6.1 POST /api/v1/instructor/courses - Create course (draft)
    */
   async createCourse(userId: string, dto: CreateCourseDto) {
     const instructor = await this.getInstructorProfileOrThrow(userId);
 
-    // Business rule: price must be at least NGN 1,000 if not free
-    if (dto.price !== undefined && dto.price > 0 && dto.price < 1000) {
-      throw new UnprocessableEntityException({
-        code: 'PRICE_BELOW_MINIMUM',
-        message:
-          'Course price must be at least NGN 1,000 or set to 0 for free courses.',
-      });
-    }
+    const pricing = this.validatePricing(dto.price, dto.isFree) ?? {
+      price: 0,
+      isFree: true,
+    };
 
     const baseSlug = dto.title
       .toLowerCase()
@@ -743,8 +1068,8 @@ export class CoursesService {
         level: dto.level,
         category: dto.category,
         outcomeTag: dto.outcomeTag,
-        price: dto.price ?? 0,
-        isFree: dto.price === 0 || dto.price === undefined,
+        price: pricing.price,
+        isFree: pricing.isFree,
         thumbnailUrl: dto.thumbnailUrl,
         tags: dto.tags ?? [],
         status: CourseStatus.DRAFT,
@@ -755,6 +1080,8 @@ export class CoursesService {
       id: course.id,
       slug: course.slug,
       status: course.status,
+      price: Number(course.price),
+      isFree: course.isFree,
     };
   }
 
@@ -782,12 +1109,7 @@ export class CoursesService {
       });
     }
 
-    if (dto.price !== undefined && dto.price > 0 && dto.price < 1000) {
-      throw new UnprocessableEntityException({
-        code: 'PRICE_BELOW_MINIMUM',
-        message: 'Course price must be at least NGN 1,000',
-      });
-    }
+    const pricing = this.validatePricing(dto.price, dto.isFree);
 
     const updated = await this.prisma.course.update({
       where: { id: courseId },
@@ -799,10 +1121,10 @@ export class CoursesService {
         ...(dto.level !== undefined ? { level: dto.level } : {}),
         ...(dto.category !== undefined ? { category: dto.category } : {}),
         ...(dto.outcomeTag !== undefined ? { outcomeTag: dto.outcomeTag } : {}),
-        ...(dto.price !== undefined
+        ...(pricing !== null
           ? {
-              price: dto.price,
-              isFree: dto.price === 0,
+              price: pricing.price,
+              isFree: pricing.isFree,
             }
           : {}),
         ...(dto.thumbnailUrl !== undefined
@@ -817,6 +1139,8 @@ export class CoursesService {
       title: updated.title,
       slug: updated.slug,
       status: updated.status,
+      price: Number(updated.price),
+      isFree: updated.isFree,
     };
   }
 

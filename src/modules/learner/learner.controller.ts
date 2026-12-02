@@ -107,4 +107,25 @@ export class LearnerController {
   ) {
     return this.learnerService.enrollInCourse(user.id, dto.courseId, user.role);
   }
+
+  @Get('lessons/:lessonId/materials')
+  @ApiBearerAuth()
+  @Roles(Role.LEARNER, Role.INSTRUCTOR, Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'View or download supporting PDF/slide materials attached to a lesson (SCRUM-36)',
+  })
+  @ApiParam({ name: 'lessonId', description: 'Lesson UUID' })
+  @ApiResponse({
+    status: 200,
+    description: 'Lesson materials with view & signed download URLs',
+  })
+  @ApiResponse({ status: 403, description: 'ENROLMENT_REQUIRED' })
+  @ApiResponse({ status: 404, description: 'LESSON_NOT_FOUND' })
+  getLessonMaterials(
+    @Param('lessonId') lessonId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.learnerService.getLessonMaterials(user.id, user.role, lessonId);
+  }
 }

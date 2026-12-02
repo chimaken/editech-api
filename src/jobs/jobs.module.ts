@@ -6,9 +6,10 @@ import { AiCourseBuilderProcessor } from './ai-course-builder.processor.js';
 import { CertificateProcessor } from './certificate.processor.js';
 import { LearnerModule } from '../modules/learner/learner.module.js';
 import { AiModule } from '../modules/ai/ai.module.js';
+import { S3Module } from '../modules/s3/s3.module.js';
 
 @Module({
-  imports: [AiModule, LearnerModule],
+  imports: [AiModule, LearnerModule, S3Module],
   providers: [
     EmailProcessor,
     PayoutProcessor,

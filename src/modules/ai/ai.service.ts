@@ -2,6 +2,8 @@ import {
   Injectable,
   ForbiddenException,
   NotFoundException,
+  BadRequestException,
+  ServiceUnavailableException,
   HttpException,
   HttpStatus,
   Logger,
@@ -14,16 +16,29 @@ import {
   type CourseScaffold,
 } from './dto/course-scaffold.dto.js';
 import { GenerateCourseDto } from './dto/generate-course.dto.js';
+import {
+  GenerateQuizDto,
+  GeneratedQuizSchema,
+  type GeneratedQuiz,
+} from './dto/generate-quiz.dto.js';
 import { TutorChatDto } from './dto/tutor-chat.dto.js';
 import {
   COURSE_BUILDER_SYSTEM_PROMPT,
   buildCourseScaffoldUserPrompt,
   buildTutorSystemPrompt,
+  QUIZ_GENERATOR_SYSTEM_PROMPT,
+  buildQuizGeneratorUserPrompt,
 } from './prompts/index.js';
 import type { Response } from 'express';
-import { Role, CourseLevel, OutcomeTag, LessonType } from '@prisma/client';
+import { Role } from '@prisma/client';
 import { AI_QUOTA_LIMITS, AI_ERROR_CODES } from './ai.constants.js';
 import { TodayUsageResponseDto } from './dto/today-usage.dto.js';
+
+export interface GeneratedLessonQuizResponse extends GeneratedQuiz {
+  lessonId: string | null;
+  aiGenerated: boolean;
+  pendingReview: boolean;
+}
 
 @Injectable()
 export class AiService {
@@ -49,6 +64,18 @@ export class AiService {
     };
   }
 
+  private requireModel() {
+    const model = this.aiProvider.getModel();
+    if (!model) {
+      throw new ServiceUnavailableException({
+        code: 'AI_PROVIDER_NOT_CONFIGURED',
+        message:
+          'Gemini AI provider is not configured. Set GEMINI_API_KEY or GOOGLE_GENERATIVE_AI_API_KEY to use AI features.',
+      });
+    }
+    return model;
+  }
+
   /**
    * Returns normalized UTC midnight for current day
    */
@@ -60,7 +87,7 @@ export class AiService {
   }
 
   /**
-   * Retrieves today's AI usage and remaining quota for a user (Phase 15 #43)
+   * Retrieves today's AI usage and remaining quota for a user (Phase 15 #43 / SCRUM-48)
    */
   async getTodayUsage(
     userId: string,
@@ -176,22 +203,12 @@ export class AiService {
       await this.checkQuota(userId, role);
     }
 
-    const model = this.aiProvider.getModel();
+    const model = this.requireModel();
     const modelName = this.aiProvider.getModelName();
 
     this.logger.log(
       `[AI Course Scaffold Request] prompt="${dto.prompt.slice(0, 80)}...", level=${dto.level || 'INTERMEDIATE'}, outcome=${dto.outcomeTag || 'GET_A_JOB'}, category=${dto.category || 'default'}`,
     );
-
-    if (!model) {
-      this.logger.warn(
-        `AI Provider not configured with valid API key. Returning deterministic scaffold stub for development.`,
-      );
-      if (userId) {
-        await this.recordUsage(userId, 500);
-      }
-      return this.generateStubScaffold(dto);
-    }
 
     const systemPrompt = COURSE_BUILDER_SYSTEM_PROMPT;
     const userPrompt = buildCourseScaffoldUserPrompt({
@@ -230,11 +247,142 @@ export class AiService {
         `[AI Course Scaffold Error] Failed to generate course scaffold from model (${modelName}): ${errorMessage}`,
         err instanceof Error ? err.stack : undefined,
       );
-      this.logger.warn('Falling back to deterministic scaffold stub.');
-      if (userId) {
-        await this.recordUsage(userId, 500);
+      throw new ServiceUnavailableException({
+        code: 'AI_GENERATION_FAILED',
+        message:
+          'Unable to generate the course outline right now. Please retry or build the outline manually.',
+      });
+    }
+  }
+
+  /**
+   * SCRUM-45 / SCRUM-46: Generate 5–10 lesson-grounded MCQ questions with explanations.
+   * Returns draft questions marked aiGenerated=true, pendingReview=true so the instructor
+   * can review/deselect before saving via QuizzesController.
+   */
+  async generateLessonQuiz(
+    userId: string,
+    role: Role,
+    dto: GenerateQuizDto,
+  ): Promise<GeneratedLessonQuizResponse> {
+    await this.checkQuota(userId, role);
+
+    const model = this.requireModel();
+    const modelName = this.aiProvider.getModelName();
+
+    let lessonTitle = dto.lessonTitle?.trim() || '';
+    let lessonContent = dto.lessonContent?.trim() || '';
+    let courseTitle: string | undefined;
+    let category: string | undefined;
+    let difficulty = dto.difficulty;
+
+    if (dto.lessonId) {
+      const lesson = await this.prisma.lesson.findUnique({
+        where: { id: dto.lessonId },
+        include: {
+          course: {
+            include: {
+              instructor: true,
+            },
+          },
+        },
+      });
+
+      if (!lesson || lesson.deletedAt !== null) {
+        throw new NotFoundException({
+          code: 'LESSON_NOT_FOUND',
+          message: `Lesson with id '${dto.lessonId}' not found`,
+        });
       }
-      return this.generateStubScaffold(dto);
+
+      if (role !== Role.ADMIN && lesson.course.instructor.userId !== userId) {
+        throw new ForbiddenException({
+          code: 'NOT_COURSE_OWNER',
+          message:
+            'You do not have permission to generate quizzes for this lesson',
+        });
+      }
+
+      if (!lessonTitle) {
+        lessonTitle = lesson.title;
+      }
+
+      if (!lessonContent && lesson.content) {
+        lessonContent = lesson.content.trim();
+      } else if (lessonContent && lesson.content) {
+        lessonContent = `${lesson.content.trim()}\n\nAdditional Instructor Notes:\n${lessonContent}`;
+      }
+
+      courseTitle = lesson.course.title;
+      category = lesson.course.category ?? undefined;
+      difficulty = difficulty ?? lesson.course.level ?? undefined;
+    }
+
+    if (!lessonTitle) {
+      throw new BadRequestException({
+        code: 'LESSON_TITLE_REQUIRED',
+        message: 'Provide either a valid lessonId or lessonTitle.',
+      });
+    }
+
+    if (!lessonContent || lessonContent.length < 20) {
+      throw new BadRequestException({
+        code: 'LESSON_CONTENT_REQUIRED',
+        message:
+          'Lesson must have content (or provide lessonContent notes of at least 20 characters) to generate relevant quiz questions.',
+      });
+    }
+
+    const questionCount = Math.min(10, Math.max(5, dto.questionCount ?? 5));
+
+    this.logger.log(
+      `[AI Quiz Request] userId=${userId}, lessonId=${dto.lessonId ?? 'none'}, lessonTitle="${lessonTitle.slice(0, 60)}", count=${questionCount}`,
+    );
+
+    const userPrompt = buildQuizGeneratorUserPrompt({
+      lessonTitle,
+      lessonContent,
+      courseTitle,
+      category,
+      difficulty,
+      questionCount,
+    });
+
+    try {
+      const { object, usage } = await generateObject({
+        model,
+        schema: GeneratedQuizSchema,
+        system: QUIZ_GENERATOR_SYSTEM_PROMPT,
+        prompt: userPrompt,
+      });
+
+      const totalTokens =
+        usage?.totalTokens ?? Math.ceil(JSON.stringify(object).length / 4);
+      await this.recordUsage(userId, totalTokens);
+
+      this.logger.log(
+        `[AI Quiz Complete] Generated ${object.questions.length} MCQs for lesson "${lessonTitle}" using ${modelName} (${totalTokens} tokens)`,
+      );
+
+      return {
+        lessonId: dto.lessonId ?? null,
+        title: object.title,
+        aiGenerated: true,
+        pendingReview: true,
+        questions: object.questions,
+      };
+    } catch (err: unknown) {
+      const errorMessage =
+        err instanceof Error ? err.message : 'Unknown quiz generation error';
+      this.logger.error(
+        `[AI Quiz Error] Failed to generate quiz from model (${modelName}): ${errorMessage}`,
+        err instanceof Error ? err.stack : undefined,
+      );
+      throw new ServiceUnavailableException({
+        code: 'AI_GENERATION_FAILED',
+        message:
+          'Unable to generate quiz questions right now. Please retry or create questions manually.',
+      });
     }
   }
 
@@ -251,7 +399,7 @@ export class AiService {
     // 0. Pre-flight quota check: ensures learner has remaining exchanges today
     await this.checkQuota(learnerId, role);
 
-    const model = this.aiProvider.getModel();
+    const model = this.requireModel();
     const modelName = this.aiProvider.getModelName();
     const latestMsg = dto.messages[dto.messages.length - 1];
 
@@ -314,23 +462,7 @@ export class AiService {
       lessonContent,
     });
 
-    // 3. Fallback if model is not configured (stub streaming)
-    if (!model) {
-      this.logger.warn(
-        `[Aria Stream Fallback] AI model not configured for streaming. Returning stub message.`,
-      );
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.setHeader('Transfer-Encoding', 'chunked');
-      const fallbackReply =
-        `Hello! I'm Aria, your learning coach. (AI Provider is currently in demo/stub mode: set GEMINI_API_KEY on Render to activate live AI). ` +
-        `Regarding your question, keep practicing and review the course material!`;
-      res.write(fallbackReply);
-      res.end();
-      await this.recordUsage(learnerId, 100);
-      return;
-    }
-
-    // 4. Stream response using Vercel AI SDK with robust error capturing
+    // 3. Stream response using Vercel AI SDK with robust error capturing
     try {
       this.logger.log(
         `[Aria Stream Start] Initiating stream with ${modelName}...`,
@@ -360,7 +492,7 @@ export class AiService {
         `[Aria Stream Complete] Delivered ${chunkCount} chunks (~${fullReply.length} chars) to learnerId=${learnerId}`,
       );
 
-      // 5. Asynchronously persist conversation history and record usage
+      // 4. Asynchronously persist conversation history and record usage
       const estimatedTokens = Math.ceil((fullReply.length + 100) / 4);
       await this.recordUsage(learnerId, estimatedTokens);
 
@@ -446,83 +578,5 @@ export class AiService {
         },
       });
     }
-  }
-
-  /**
-   * Safe fallback scaffold generator for dev/tests without API key
-   */
-  private generateStubScaffold(dto: GenerateCourseDto): CourseScaffold {
-    return {
-      title: `${dto.prompt} - Complete Guide`,
-      description: `Comprehensive course covering ${dto.prompt} with real-world architectures, hands-on projects, and production patterns.`,
-      category: dto.category || 'Backend Development',
-      level: dto.level || CourseLevel.INTERMEDIATE,
-      outcomeTag: dto.outcomeTag || OutcomeTag.GET_A_JOB,
-      tags: ['software-architecture', 'typescript', 'production'],
-      sections: [
-        {
-          title: 'Section 1: Foundations & Architecture',
-          position: 1,
-          lessons: [
-            {
-              title: 'Introduction & Core Concepts',
-              type: LessonType.VIDEO,
-              position: 1,
-              estimatedDuration: 12,
-              contentSummary:
-                'Overview of system architecture and prerequisites.',
-            },
-            {
-              title: 'Environment Setup & Docker Compose',
-              type: LessonType.TEXT,
-              position: 2,
-              estimatedDuration: 15,
-              contentSummary: 'Step-by-step setup guide with config files.',
-            },
-            {
-              title: 'Module 1 Knowledge Check',
-              type: LessonType.QUIZ,
-              position: 3,
-              estimatedDuration: 10,
-              contentSummary: 'Evaluate foundational concepts.',
-              quizQuestions: [
-                {
-                  questionText: 'What is the primary role of a message broker?',
-                  options: [
-                    'Decouple communication between services',
-                    'Directly serve HTML templates',
-                    'Replace the relational database',
-                    'Manage frontend CSS stylesheets',
-                  ],
-                  correctOptionIndex: 0,
-                  explanation:
-                    'Message brokers decouple producers and consumers asynchronously.',
-                },
-              ],
-            },
-          ],
-        },
-        {
-          title: 'Section 2: Hands-on Implementation',
-          position: 2,
-          lessons: [
-            {
-              title: 'Building the First Service',
-              type: LessonType.VIDEO,
-              position: 1,
-              estimatedDuration: 22,
-              contentSummary: 'Live walkthrough building the service.',
-            },
-            {
-              title: 'Testing and Verification Patterns',
-              type: LessonType.TEXT,
-              position: 2,
-              estimatedDuration: 18,
-              contentSummary: 'Writing unit and integration test suites.',
-            },
-          ],
-        },
-      ],
-    };
   }
 }

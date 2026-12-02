@@ -1,6 +1,10 @@
 import { jest } from '@jest/globals';
 import { Test, TestingModule } from '@nestjs/testing';
-import { HttpException, HttpStatus } from '@nestjs/common';
+import {
+  HttpException,
+  HttpStatus,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { Role, UserStatus } from '@prisma/client';
 import type { Response } from 'express';
 import { AiController } from '../../src/modules/ai/ai.controller.js';
@@ -8,6 +12,7 @@ import { AiService } from '../../src/modules/ai/ai.service.js';
 import { AiProvider } from '../../src/modules/ai/ai.provider.js';
 import { PrismaService } from '../../src/modules/prisma/prisma.service.js';
 import { TutorPersona } from '../../src/modules/ai/dto/tutor-chat.dto.js';
+import { resolveNigerianDomainTemplate } from '../../src/modules/ai/prompts/course-builder.prompts.js';
 import type { AuthenticatedUser } from '../../src/common/decorators/current-user.decorator.js';
 
 describe('AiController', () => {
@@ -15,10 +20,12 @@ describe('AiController', () => {
 
   const mockFindUnique = jest.fn<(...args: unknown[]) => Promise<unknown>>();
   const mockUpsert = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockLessonFindUnique =
+    jest.fn<(...args: unknown[]) => Promise<unknown>>();
 
   const mockPrismaService = {
     enrolment: { findUnique: jest.fn() },
-    lesson: { findUnique: jest.fn() },
+    lesson: { findUnique: mockLessonFindUnique },
     aiConversation: {
       findMany: jest.fn(),
       findFirst: jest.fn(),
@@ -61,6 +68,8 @@ describe('AiController', () => {
 
   beforeEach(async () => {
     jest.clearAllMocks();
+    mockAiProvider.getModel.mockReturnValue(null);
+    mockAiProvider.hasValidKey.mockReturnValue(false);
 
     const module: TestingModule = await Test.createTestingModule({
       controllers: [AiController],
@@ -88,15 +97,71 @@ describe('AiController', () => {
     });
   });
 
-  it('should return structured course scaffold in fallback mode when model is unconfigured', async () => {
-    const result = await controller.generateCourseScaffold({
-      prompt: 'Build microservices with NestJS and Kafka',
+  it('should resolve Nigerian PM and UI/UX prompt templates accurately (SCRUM-44)', () => {
+    const pm = resolveNigerianDomainTemplate(
+      'Product Management',
+      'Building a fintech roadmap for Lagos',
+    );
+    expect(pm.domain).toBe('PRODUCT_MANAGEMENT');
+    expect(pm.template).toContain('Paystack');
+
+    const uiux = resolveNigerianDomainTemplate(
+      'Design',
+      'Figma Design Systems and wireframes',
+    );
+    expect(uiux.domain).toBe('UI_UX');
+    expect(uiux.template).toContain('Figma');
+
+    const general = resolveNigerianDomainTemplate(
+      'Backend Engineering',
+      'NestJS Microservices',
+    );
+    expect(general.domain).toBe('GENERAL');
+  });
+
+  it('should throw 503 AI_PROVIDER_NOT_CONFIGURED instead of stubbing when Gemini key is missing', async () => {
+    mockFindUnique.mockResolvedValue(null);
+
+    await expect(
+      controller.generateCourseScaffold(
+        { prompt: 'Build microservices with NestJS and Kafka' },
+        mockInstructor,
+      ),
+    ).rejects.toThrow(ServiceUnavailableException);
+
+    await expect(
+      controller.generateQuiz(
+        {
+          lessonTitle: 'Design Tokens',
+          lessonContent:
+            'Semantic color tokens separate UI intent from raw hex values for maintainable themes.',
+        },
+        mockInstructor,
+      ),
+    ).rejects.toThrow(ServiceUnavailableException);
+  });
+
+  it('should reject AI quiz generation when lesson content is missing (SCRUM-45)', async () => {
+    mockFindUnique.mockResolvedValue(null);
+    mockAiProvider.getModel.mockReturnValue({ provider: 'google' });
+    mockLessonFindUnique.mockResolvedValue({
+      id: 'lesson-1',
+      title: 'Intro',
+      content: null,
+      deletedAt: null,
+      course: {
+        title: 'UI/UX',
+        category: 'UI/UX Design',
+        level: 'BEGINNER',
+        instructor: { userId: mockInstructor.id },
+      },
     });
 
-    expect(result).toBeDefined();
-    expect(result.title).toContain('NestJS');
-    expect(result.sections.length).toBeGreaterThan(0);
-    expect(result.sections[0]?.lessons.length).toBeGreaterThan(0);
+    await expect(
+      controller.generateQuizForLesson('lesson-1', {}, mockInstructor),
+    ).rejects.toMatchObject({
+      status: HttpStatus.BAD_REQUEST,
+    });
   });
 
   it('should return today usage and remaining quota for an instructor', async () => {
@@ -188,36 +253,5 @@ describe('AiController', () => {
       const res = httpErr.getResponse() as Record<string, unknown>;
       expect(res['code']).toBe('DAILY_LIMIT_REACHED');
     }
-  });
-
-  it('should record usage and increment tokens upon successful generation', async () => {
-    mockFindUnique.mockResolvedValue(null);
-    mockUpsert.mockResolvedValue({
-      id: 'usage-3',
-      userId: 'instructor-1',
-      date: new Date(),
-      exchanges: 1,
-      tokensUsed: 500,
-    });
-
-    await controller.generateCourseScaffold(
-      { prompt: 'GraphQL in NestJS' },
-      mockInstructor,
-    );
-
-    expect(mockUpsert).toHaveBeenCalled();
-    const calls = mockUpsert.mock.calls;
-    const upsertArg = calls[0]?.[0] as {
-      where: { userId_date: { userId: string } };
-      update: {
-        exchanges: { increment: number };
-        tokensUsed: { increment: number };
-      };
-    };
-    expect(upsertArg.where.userId_date.userId).toBe('instructor-1');
-    expect(upsertArg.update).toEqual({
-      exchanges: { increment: 1 },
-      tokensUsed: { increment: 500 },
-    });
   });
 });
