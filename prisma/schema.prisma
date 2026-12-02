@@ -1,6 +1,6 @@
 // Prisma Schema for Createch Digital Solutions
 // AI-Powered Learning Marketplace
-// Phase 13: Database Design (Consolidated 22 Tables across 7 Domains)
+// Phase 13 + Sprint 4: Database Design (23 Tables across 7 Domains)
 
 generator client {
   provider = "prisma-client-js"

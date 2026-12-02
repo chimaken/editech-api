@@ -1,259 +1,240 @@
-# 03. Curriculum & Delivery API Contracts
+# 03. Curriculum, Media, Quizzes & Analytics API Contracts
 
 ## 1. Overview
-This document defines the REST API contracts between the NestJS backend (`editech-api`) and the Next.js frontend (`editech-web`) for course authoring, curriculum delivery, and student progress tracking.
+This document defines the REST API contracts between the NestJS backend (`editech-api`) and the Next.js frontend (`editech-web`) for instructor course authoring, Cloudflare R2 media & transcoding, AI quiz generation & persistence, instructor revenue/analytics, and learner curriculum delivery.
 
 ---
 
-## 2. Instructor Course Authoring APIs
+## 2. Instructor Course Authoring & Preview APIs
 
-### A. Create Course Draft
-* **Method**: `POST`
+### A. List Instructor Courses
+* **Method**: `GET`
 * **Route**: `/api/v1/instructor/courses`
+* **Auth**: `Bearer <token>` (`Role: INSTRUCTOR | ADMIN`)
+* **Response (200 OK)**: Array of all non-deleted courses authored by the instructor across all statuses (`DRAFT`, `PENDING`, `PUBLISHED`, `REJECTED`).
+
+### B. Get Editable Course Detail
+* **Method**: `GET`
+* **Route**: `/api/v1/instructor/courses/:id`
+* **Auth**: `Bearer <token>` (`Role: INSTRUCTOR | ADMIN`, course owner)
+* **Response (200 OK)**: Full course structure including sections, lessons (`videoUrl`, `videoStatus`, `videoQualities`, `videoError`, `content`, `isPreview`), attached `materials`, and `quiz` summary (`id`, `title`, `passMark`, `questionsCount`).
+
+### C. Preview Course as Learner (Draft / Unpublished) (`SCRUM-38`)
+* **Method**: `GET`
+* **Route**: `/api/v1/instructor/courses/:id/preview`
+* **Auth**: `Bearer <token>` (`Role: INSTRUCTOR | ADMIN`, course owner)
+* **Response (200 OK)**: Exact learner course-detail payload shape with `isPreviewMode: true`, `enrolmentPath: "FREE" | "PAID"`, and all lessons unlocked (`isLocked: false`), without requiring publication first.
+
+### D. Create & Update Course Draft (`SCRUM-38`)
+* **Routes**: `POST /api/v1/instructor/courses`, `PATCH /api/v1/instructor/courses/:id`
+* **Auth**: `Bearer <token>` (`Role: INSTRUCTOR | ADMIN`)
+* **Pricing Validation**:
+  * Setting `isFree: true` or `price: 0` saves `{ price: 0, isFree: true }` and switches enrolment to the free path.
+  * Paid courses must fall within `1,000`–`5,000,000` NGN (`422 PRICE_BELOW_MINIMUM` / `422 PRICE_ABOVE_MAXIMUM`).
+* **Request Body**:
+```json
+{
+  "title": "Mastering Product Management in Nigeria",
+  "category": "Product Management",
+  "level": "INTERMEDIATE",
+  "outcomeTag": "GET_A_JOB",
+  "price": 25000,
+  "isFree": false,
+  "description": "Hands-on PM training with Nigerian fintech case studies.",
+  "tags": ["product-management", "fintech", "prd"]
+}
+```
+
+### E. Create Section & Lesson
+* **Routes**:
+  * `POST /api/v1/instructor/courses/:id/sections`
+  * `POST /api/v1/instructor/sections/:id/lessons`
+  * `POST /api/v1/instructor/courses/:id/submit`
+  * `DELETE /api/v1/instructor/courses/:id`
+
+---
+
+## 3. Cloudflare R2 Video Upload, Transcoding & Lesson Materials (`SCRUM-36` / `SCRUM-37`)
+
+> All storage routes use real Cloudflare R2 operations (no stub mode). If R2 environment variables are missing, the API returns `503 STORAGE_NOT_CONFIGURED`.
+
+### A. Request Video Upload URL
+* **Method**: `POST`
+* **Route**: `/api/v1/instructor/lessons/:id/upload-url`
+* **Request Body**:
+```json
+{
+  "contentType": "video/mp4",
+  "fileName": "module-1-intro.mp4"
+}
+```
+* **Response (200 OK)**:
+```json
+{
+  "uploadUrl": "https://<account>.r2.cloudflarestorage.com/...",
+  "key": "courses/<courseId>/lessons/<lessonId>/raw/1733180000000.mp4",
+  "expiresIn": 900,
+  "lessonId": "<lessonId>",
+  "videoStatus": "UPLOADING"
+}
+```
+
+### B. Complete Video Upload & Enqueue BullMQ Transcoding
+* **Method**: `POST`
+* **Route**: `/api/v1/instructor/lessons/:id/upload-complete`
+* **Behavior**: Verifies the object exists in R2 (`HeadObject`), updates `lessons.video_status = 'QUEUED'`, and enqueues `JOB_NAMES.VIDEO.TRANSCODE` on `video-transcode-queue` for FFmpeg adaptive HLS transcoding (`360p`, `720p`, `1080p`, `master.m3u8`).
+* **Request Body**:
+```json
+{
+  "key": "courses/<courseId>/lessons/<lessonId>/raw/1733180000000.mp4"
+}
+```
+* **Response (200 OK)**:
+```json
+{
+  "success": true,
+  "message": "Video uploaded to Cloudflare R2 and queued for transcoding",
+  "lessonId": "<lessonId>",
+  "jobId": "42",
+  "sourceKey": "courses/<courseId>/lessons/<lessonId>/raw/1733180000000.mp4",
+  "videoStatus": "QUEUED"
+}
+```
+
+### C. Poll Video Transcoding Status & Quality Options
+* **Method**: `GET`
+* **Route**: `/api/v1/instructor/lessons/:id/video-status`
+* **Response (200 OK)**:
+```json
+{
+  "lessonId": "<lessonId>",
+  "videoStatus": "READY",
+  "videoUrl": "https://pub-xxxx.r2.dev/courses/.../hls/.../master.m3u8",
+  "videoDuration": 640,
+  "videoQualities": [
+    { "label": "Auto", "mimeType": "application/vnd.apple.mpegurl", "url": "https://.../master.m3u8" },
+    { "label": "360p", "height": 360, "bandwidth": 900000, "mimeType": "application/vnd.apple.mpegurl", "url": "https://.../360p.m3u8" },
+    { "label": "720p", "height": 720, "bandwidth": 2950000, "mimeType": "application/vnd.apple.mpegurl", "url": "https://.../720p.m3u8" }
+  ],
+  "videoError": null
+}
+```
+
+### D. Lesson Supporting Materials (PDFs, Slides, Worksheets)
+* **Request Upload URL**: `POST /api/v1/instructor/lessons/:id/materials/upload-url`
+  * Body: `{ "fileName": "week-1-slides.pdf", "contentType": "application/pdf", "fileSize": 2450120 }`
+* **Attach Verified Material**: `POST /api/v1/instructor/lessons/:id/materials`
+  * Body: `{ "title": "Week 1 Slides", "fileName": "week-1-slides.pdf", "key": "courses/.../materials/...", "mimeType": "application/pdf", "fileSize": 2450120 }`
+  * Persists into `lesson_materials` after verifying the object exists in R2.
+* **List Materials (Instructor)**: `GET /api/v1/instructor/lessons/:id/materials`
+* **Delete Material**: `DELETE /api/v1/instructor/lessons/:id/materials/:materialId` (removes from R2 and DB).
+
+---
+
+## 4. AI Quiz Generator & Quiz Persistence (`SCRUM-45` / `SCRUM-46`)
+
+### A. Generate 5–10 Lesson-Grounded MCQ Questions
+* **Routes**:
+  * `POST /api/v1/ai/lessons/:lessonId/quiz`
+  * `POST /api/v1/ai/quiz`
 * **Auth**: `Bearer <token>` (`Role: INSTRUCTOR | ADMIN`)
 * **Request Body**:
 ```json
 {
-  "title": "Mastering Microservices with NestJS",
-  "category": "Backend Development",
-  "level": "INTERMEDIATE",
-  "outcomeTag": "GET_A_JOB",
-  "price": 45000,
-  "description": "Learn event-driven architectures, Kafka, and Redis caching.",
-  "tags": ["nestjs", "microservices", "kafka"]
-}
-```
-* **Response (201 Created)**:
-```json
-{
-  "id": "018f3a72-8812-7000-8000-000000000001",
-  "instructorId": "user_123",
-  "title": "Mastering Microservices with NestJS",
-  "slug": "mastering-microservices-with-nestjs",
-  "status": "DRAFT",
-  "price": 45000,
-  "createdAt": "2026-11-03T09:00:00.000Z"
-}
-```
-
----
-
-### B. Create Course Section
-* **Method**: `POST`
-* **Route**: `/api/v1/instructor/courses/:courseId/sections`
-* **Request Body**:
-```json
-{
-  "title": "Section 1: Event-Driven Architecture Fundamentals",
-  "position": 1
-}
-```
-* **Response (201 Created)**:
-```json
-{
-  "id": "018f3a72-8812-7000-8000-000000000002",
-  "courseId": "018f3a72-8812-7000-8000-000000000001",
-  "title": "Section 1: Event-Driven Architecture Fundamentals",
-  "position": 1
-}
-```
-
----
-
-### C. Create Lesson in Section
-* **Method**: `POST`
-* **Route**: `/api/v1/instructor/sections/:sectionId/lessons`
-* **Request Body**:
-```json
-{
-  "title": "Understanding Event Buses and Message Brokers",
-  "type": "VIDEO",
-  "position": 1,
-  "isPreview": false
-}
-```
-* **Response (201 Created)**:
-```json
-{
-  "id": "018f3a72-8812-7000-8000-000000000003",
-  "sectionId": "018f3a72-8812-7000-8000-000000000002",
-  "courseId": "018f3a72-8812-7000-8000-000000000001",
-  "title": "Understanding Event Buses and Message Brokers",
-  "type": "VIDEO",
-  "position": 1,
-  "isPreview": false,
-  "isPublished": false
-}
-```
-
----
-
-### D. Update Lesson Content (Polymorphic)
-* **Method**: `PATCH`
-* **Route**: `/api/v1/instructor/lessons/:lessonId`
-* **Request Body (Video Lesson)**:
-```json
-{
-  "videoUrl": "https://cdn.editech.io/courses/microservices/lesson-1.m3u8",
-  "videoDuration": 420,
-  "isPublished": true
-}
-```
-* **Request Body (Text / Article Lesson)**:
-```json
-{
-  "content": "# Event Bus Fundamentals\n\nIn this lesson, we explore publish-subscribe patterns...",
-  "isPublished": true
+  "lessonContent": "Optional supplementary notes if lesson text is empty",
+  "questionCount": 7,
+  "difficulty": "INTERMEDIATE"
 }
 ```
 * **Response (200 OK)**:
 ```json
 {
-  "id": "018f3a72-8812-7000-8000-000000000003",
-  "isPublished": true,
-  "updatedAt": "2026-11-03T09:15:00.000Z"
-}
-```
-
----
-
-### E. Get Presigned S3/R2 Upload URL for Video
-* **Method**: `POST`
-* **Route**: `/api/v1/instructor/lessons/:lessonId/upload-url`
-* **Request Body**:
-```json
-{
-  "fileName": "lesson1_intro.mp4",
-  "fileType": "video/mp4",
-  "fileSize": 154820300
-}
-```
-* **Response (200 OK)**:
-```json
-{
-  "uploadUrl": "https://storage.editech.io/uploads/temp/...?signature=...",
-  "assetUrl": "https://cdn.editech.io/courses/raw/lesson1_intro.mp4",
-  "expiresInSeconds": 900
-}
-```
-
----
-
-## 3. Learner Classroom & Progress APIs
-
-### A. Get Course Classroom Curriculum
-* **Method**: `GET`
-* **Route**: `/api/v1/courses/:slug/classroom`
-* **Auth**: `Bearer <token>` (Enrolled student)
-* **Response (200 OK)**:
-```json
-{
-  "courseId": "018f3a72-8812-7000-8000-000000000001",
-  "title": "Mastering Microservices with NestJS",
-  "enrolmentStatus": "ACTIVE",
-  "overallProgress": 33,
-  "sections": [
+  "lessonId": "<lessonId>",
+  "title": "Design Tokens Knowledge Check",
+  "aiGenerated": true,
+  "pendingReview": true,
+  "questions": [
     {
-      "id": "sec_01",
-      "title": "Section 1: Event-Driven Architecture Fundamentals",
-      "position": 1,
-      "lessons": [
-        {
-          "id": "les_01",
-          "title": "Understanding Event Buses",
-          "type": "VIDEO",
-          "position": 1,
-          "videoUrl": "https://cdn.editech.io/courses/microservices/lesson-1.mp4",
-          "videoDuration": 420,
-          "progress": {
-            "watchTime": 390,
-            "isCompleted": true
-          }
-        },
-        {
-          "id": "les_02",
-          "title": "Architecture Comparison Matrix",
-          "type": "TEXT",
-          "position": 2,
-          "content": "# Architecture Matrix...",
-          "progress": {
-            "isCompleted": false
-          }
-        },
-        {
-          "id": "les_03",
-          "title": "Section 1 Checkpoint",
-          "type": "QUIZ",
-          "position": 3,
-          "quiz": {
-            "id": "quiz_01",
-            "passMark": 75,
-            "questionsCount": 5
-          },
-          "progress": {
-            "isCompleted": false
-          }
-        }
-      ]
+      "questionText": "Why should semantic color tokens be separated from raw hex values?",
+      "options": [
+        "To decouple UI intent from theme palettes",
+        "To increase stylesheet size",
+        "To prevent responsive layouts",
+        "To bypass WCAG contrast checks"
+      ],
+      "correctOptionIndex": 0,
+      "explanation": "Semantic tokens map intent (e.g. surface-primary) to theme values so themes can change without rewriting components."
     }
   ]
 }
 ```
 
----
-
-### B. Sync Video Watch Progress (Heartbeat)
-* **Method**: `POST`
-* **Route**: `/api/v1/learner/lessons/:lessonId/progress`
+### B. Save Approved Quiz Questions
+* **Routes**: `PUT /api/v1/quizzes/lessons/:lessonId` (and `POST` alias)
+* **Auth**: `Bearer <token>` (`Role: INSTRUCTOR | ADMIN`, course owner)
 * **Request Body**:
 ```json
 {
-  "watchTime": 125
-}
-```
-* **Response (200 OK)**:
-```json
-{
-  "watchTime": 125,
-  "isCompleted": false
-}
-```
-
----
-
-### C. Mark Lesson Complete
-* **Method**: `POST`
-* **Route**: `/api/v1/learner/lessons/:lessonId/complete`
-* **Response (200 OK)**:
-```json
-{
-  "lessonId": "les_01",
-  "isCompleted": true,
-  "courseProgressPercentage": 33,
-  "completedAt": "2026-11-03T09:20:00.000Z"
-}
-```
-
----
-
-### D. Submit Quiz Attempt
-* **Method**: `POST`
-* **Route**: `/api/v1/learner/quizzes/:quizId/attempt`
-* **Request Body**:
-```json
-{
-  "answers": [
-    { "questionId": "q1", "selectedOption": 2 },
-    { "questionId": "q2", "selectedOption": 0 }
+  "title": "Design Tokens Knowledge Check",
+  "passMark": 70,
+  "questions": [
+    {
+      "questionText": "Why should semantic color tokens be separated from raw hex values?",
+      "options": ["To decouple UI intent from theme palettes", "Option B", "Option C", "Option D"],
+      "correctOptionIndex": 0,
+      "explanation": "Semantic tokens decouple intent from raw palette values."
+    }
   ]
 }
 ```
+
+### C. Get Lesson Quiz & Delete Quiz
+* **Get Quiz**: `GET /api/v1/quizzes/lessons/:lessonId` (course owner/admin receives `correctOptionIndex` and `explanation`; enrolled learners receive questions without answer keys).
+* **Delete Quiz**: `DELETE /api/v1/quizzes/:quizId` (`Role: INSTRUCTOR | ADMIN`).
+
+---
+
+## 5. Instructor Revenue, Payouts & Analytics (`SCRUM-39` / `SCRUM-40`)
+
+* **Revenue Dashboard**: `GET /api/v1/instructor/revenue?courseId=&period=30d&from=&to=`
+  * Returns `summary` (`totalEarnings`, `totalGrossSales`, `platformFees`, `availableBalance`, `totalPaidOut`, `pendingPayouts`, `totalTransactions`, `totalEnrolments`), `earningsChart`, `courseBreakdown`, and `recentEnrolments`.
+* **Payout History**: `GET /api/v1/instructor/payouts?page=1&limit=20&status=`
+  * Returns `summary` (`availableBalance`, `totalPaidOut`, `pendingPayouts`), paginated `items` (`id`, `amount`, `status`, `paystackTransferCode`, `requestedAt`, `paidAt`), and `pagination`.
+* **Analytics Dashboard**: `GET /api/v1/instructor/analytics?courseId=&period=30d`
+  * Returns `overview` (`totalStudents`, `activeEnrolments`, `completedEnrolments`, `overallCompletionRate`, `averageProgress`, `totalEarnings`, `averageRating`, `totalReviews`), `enrolmentTrends`, `earningsChart`, and `courseMetrics`.
+
+---
+
+## 6. Learner Enrolment & Classroom Delivery APIs
+
+### A. Enroll & Retrieve Enrolments
+* `POST /api/v1/learner/courses/:courseId/enroll` (or `POST /api/v1/learner/enrolments` with `{ "courseId": "..." }`)
+* `GET /api/v1/learner/enrolments`
+* `GET /api/v1/learner/enrolments/:courseId`
+
+### B. View / Download Lesson Materials (`SCRUM-36`)
+* **Method**: `GET`
+* **Route**: `/api/v1/learner/lessons/:lessonId/materials`
+* **Auth**: `Bearer <token>` (Enrolled learner, preview lesson, course owner, or admin)
 * **Response (200 OK)**:
 ```json
 {
-  "score": 100,
-  "passed": true,
-  "xpAwarded": 50,
-  "lessonMarkedComplete": true
+  "lessonId": "<lessonId>",
+  "materials": [
+    {
+      "id": "<materialId>",
+      "title": "Week 1 Slides",
+      "fileName": "week-1-slides.pdf",
+      "mimeType": "application/pdf",
+      "fileSize": 2450120,
+      "viewUrl": "https://pub-xxxx.r2.dev/courses/.../week-1-slides.pdf",
+      "downloadUrl": "https://<account>.r2.cloudflarestorage.com/...?response-content-disposition=attachment..."
+    }
+  ]
 }
 ```
+
+### C. Planned Classroom Progress Endpoints
+* `POST /api/v1/learner/lessons/:lessonId/progress` — Video watch-time heartbeat.
+* `POST /api/v1/learner/lessons/:lessonId/complete` — Mark lesson complete and recalculate course progress.
+* `POST /api/v1/learner/quizzes/:quizId/attempt` — Submit quiz answers, grade against `quiz_questions.correct_option_index`, return `explanation`s and award XP.
