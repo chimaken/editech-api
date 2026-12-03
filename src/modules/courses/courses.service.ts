@@ -401,6 +401,16 @@ export class CoursesService {
                 materials: {
                   orderBy: { createdAt: 'asc' },
                 },
+                quizzes: {
+                  where: { deletedAt: null },
+                  include: {
+                    _count: {
+                      select: {
+                        questions: { where: { deletedAt: null } },
+                      },
+                    },
+                  },
+                },
               },
             },
           },
@@ -424,7 +434,13 @@ export class CoursesService {
       status: EnrolmentStatus;
       progress: number;
       enrolledAt: Date;
+      completedAt: Date | null;
     } | null = null;
+
+    const progressByLessonId = new Map<
+      string,
+      { isCompleted: boolean; watchTime: number }
+    >();
 
     if (currentUserId) {
       const enrolment = await this.prisma.enrolment.findUnique({
@@ -442,7 +458,27 @@ export class CoursesService {
           status: enrolment.status,
           progress: Number(enrolment.progress),
           enrolledAt: enrolment.enrolledAt,
+          completedAt: enrolment.completedAt,
         };
+
+        const progressRows = await this.prisma.lessonProgress.findMany({
+          where: {
+            learnerId: currentUserId,
+            courseId: course.id,
+          },
+          select: {
+            lessonId: true,
+            isCompleted: true,
+            watchTime: true,
+          },
+        });
+
+        for (const row of progressRows) {
+          progressByLessonId.set(row.lessonId, {
+            isCompleted: row.isCompleted,
+            watchTime: row.watchTime,
+          });
+        }
       }
     }
 
@@ -452,6 +488,8 @@ export class CoursesService {
       position: section.position,
       lessons: section.lessons.map((lesson) => {
         const isLocked = !lesson.isPreview && !learnerEnrolment;
+        const lessonProgress = progressByLessonId.get(lesson.id);
+        const quiz = lesson.quizzes?.[0];
         return {
           id: lesson.id,
           title: lesson.title,
@@ -460,6 +498,12 @@ export class CoursesService {
           duration: lesson.videoDuration || 0,
           isPreview: lesson.isPreview,
           isLocked,
+          ...(learnerEnrolment
+            ? {
+                isCompleted: lessonProgress?.isCompleted ?? false,
+                watchTime: lessonProgress?.watchTime ?? 0,
+              }
+            : {}),
           ...(!isLocked
             ? {
                 videoUrl: lesson.videoUrl,
@@ -474,6 +518,14 @@ export class CoursesService {
                   mimeType: m.mimeType,
                   fileSize: m.fileSize,
                 })),
+                quiz: quiz
+                  ? {
+                      id: quiz.id,
+                      title: quiz.title,
+                      passMark: quiz.passMark,
+                      questionsCount: quiz._count.questions,
+                    }
+                  : null,
               }
             : {}),
         };
@@ -1006,6 +1058,16 @@ export class CoursesService {
               include: {
                 materials: {
                   orderBy: { createdAt: 'asc' },
+                },
+                quizzes: {
+                  where: { deletedAt: null },
+                  include: {
+                    _count: {
+                      select: {
+                        questions: { where: { deletedAt: null } },
+                      },
+                    },
+                  },
                 },
               },
             },

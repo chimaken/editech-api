@@ -3,12 +3,15 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { ForbiddenException, BadRequestException } from '@nestjs/common';
 import { Role, UserStatus, EnrolmentStatus } from '@prisma/client';
 import { QuizzesController } from '../../src/modules/quizzes/quizzes.controller.js';
+import { LearnerQuizzesController } from '../../src/modules/quizzes/learner-quizzes.controller.js';
 import { QuizzesService } from '../../src/modules/quizzes/quizzes.service.js';
 import { PrismaService } from '../../src/modules/prisma/prisma.service.js';
+import { LearnerService } from '../../src/modules/learner/learner.service.js';
 import type { AuthenticatedUser } from '../../src/common/decorators/current-user.decorator.js';
 
 describe('QuizzesController', () => {
   let controller: QuizzesController;
+  let learnerQuizzesController: LearnerQuizzesController;
 
   const mockLessonFindUnique =
     jest.fn<(...args: unknown[]) => Promise<unknown>>();
@@ -22,6 +25,11 @@ describe('QuizzesController', () => {
   const mockQuestionUpdateMany =
     jest.fn<(...args: unknown[]) => Promise<unknown>>();
   const mockEnrolmentFindUnique =
+    jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockAttemptCreate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockAttemptFindMany =
+    jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockMarkLessonCompleted =
     jest.fn<(...args: unknown[]) => Promise<unknown>>();
 
   const mockTx = {
@@ -45,6 +53,10 @@ describe('QuizzesController', () => {
     },
     quizQuestion: {
       updateMany: mockQuestionUpdateMany,
+    },
+    quizAttempt: {
+      create: mockAttemptCreate,
+      findMany: mockAttemptFindMany,
     },
     enrolment: {
       findUnique: mockEnrolmentFindUnique,
@@ -83,17 +95,26 @@ describe('QuizzesController', () => {
     jest.clearAllMocks();
 
     const module: TestingModule = await Test.createTestingModule({
-      controllers: [QuizzesController],
+      controllers: [QuizzesController, LearnerQuizzesController],
       providers: [
         QuizzesService,
         {
           provide: PrismaService,
           useValue: mockPrismaService,
         },
+        {
+          provide: LearnerService,
+          useValue: {
+            markLessonCompleted: mockMarkLessonCompleted,
+          },
+        },
       ],
     }).compile();
 
     controller = module.get<QuizzesController>(QuizzesController);
+    learnerQuizzesController = module.get<LearnerQuizzesController>(
+      LearnerQuizzesController,
+    );
   });
 
   it('should be defined', () => {
@@ -238,5 +259,228 @@ describe('QuizzesController', () => {
     await expect(
       controller.getLessonQuiz('lesson-1', learnerUser),
     ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('should grade a passing quiz attempt, return explanations, and mark lesson complete (SCRUM-61/62)', async () => {
+    const attemptedAt = new Date('2026-12-03T18:00:00.000Z');
+    mockQuizFindUnique.mockResolvedValue({
+      id: 'quiz-1',
+      lessonId: 'lesson-1',
+      courseId: 'course-1',
+      title: 'Tokens Quiz',
+      passMark: 70,
+      deletedAt: null,
+      lesson: {
+        id: 'lesson-1',
+        isPreview: false,
+        isPublished: true,
+        deletedAt: null,
+      },
+      course: { instructor: { userId: instructorUser.id } },
+      questions: [
+        {
+          id: 'q-1',
+          questionText: 'What is a semantic token?',
+          options: ['Intent alias', 'Raw hex', 'Padding', 'Font'],
+          correctOptionIndex: 0,
+          explanation: 'Semantic tokens describe intent.',
+          position: 1,
+        },
+        {
+          id: 'q-2',
+          questionText: 'Which contrast ratio meets WCAG AA normal text?',
+          options: ['2:1', '4.5:1', '1.5:1', '3:1'],
+          correctOptionIndex: 1,
+          explanation: 'WCAG AA requires 4.5:1 for normal text.',
+          position: 2,
+        },
+      ],
+    });
+    mockEnrolmentFindUnique.mockResolvedValue({
+      id: 'enr-1',
+      status: EnrolmentStatus.ACTIVE,
+      progress: 50,
+    });
+    mockAttemptCreate.mockResolvedValue({
+      id: 'attempt-1',
+      score: 100,
+      passed: true,
+      attemptedAt,
+    });
+    mockMarkLessonCompleted.mockResolvedValue({
+      lessonId: 'lesson-1',
+      courseId: 'course-1',
+      isCompleted: true,
+      courseProgressPercentage: 100,
+      enrolmentStatus: EnrolmentStatus.COMPLETED,
+    });
+
+    const result = await controller.submitAttempt(
+      'quiz-1',
+      {
+        answers: [
+          { questionId: 'q-1', selectedOptionIndex: 0 },
+          { questionId: 'q-2', selectedOptionIndex: 1 },
+        ],
+      },
+      learnerUser,
+    );
+
+    expect(result.score).toBe(100);
+    expect(result.passed).toBe(true);
+    expect(result.correctCount).toBe(2);
+    expect(result.totalQuestions).toBe(2);
+    expect(result.lessonMarkedComplete).toBe(true);
+    expect(result.courseProgressPercentage).toBe(100);
+    expect(result.enrolmentStatus).toBe(EnrolmentStatus.COMPLETED);
+    expect(result.results[0]).toMatchObject({
+      questionId: 'q-1',
+      isCorrect: true,
+      correctOptionIndex: 0,
+      explanation: 'Semantic tokens describe intent.',
+    });
+    expect(mockMarkLessonCompleted).toHaveBeenCalledWith(
+      learnerUser.id,
+      'lesson-1',
+    );
+  });
+
+  it('should grade a failing attempt with explanations, allow retries, and not mark lesson complete', async () => {
+    mockQuizFindUnique.mockResolvedValue({
+      id: 'quiz-1',
+      lessonId: 'lesson-1',
+      courseId: 'course-1',
+      title: 'Tokens Quiz',
+      passMark: 70,
+      deletedAt: null,
+      lesson: {
+        id: 'lesson-1',
+        isPreview: false,
+        isPublished: true,
+        deletedAt: null,
+      },
+      course: { instructor: { userId: instructorUser.id } },
+      questions: [
+        {
+          id: 'q-1',
+          questionText: 'Q1',
+          options: ['A', 'B', 'C', 'D'],
+          correctOptionIndex: 0,
+          explanation: 'A is right.',
+          position: 1,
+        },
+        {
+          id: 'q-2',
+          questionText: 'Q2',
+          options: ['A', 'B', 'C', 'D'],
+          correctOptionIndex: 2,
+          explanation: 'C is right.',
+          position: 2,
+        },
+      ],
+    });
+    mockEnrolmentFindUnique.mockResolvedValue({
+      id: 'enr-1',
+      status: EnrolmentStatus.ACTIVE,
+      progress: 25,
+    });
+    mockAttemptCreate.mockResolvedValue({
+      id: 'attempt-fail',
+      score: 50,
+      passed: false,
+      attemptedAt: new Date(),
+    });
+
+    const result = await learnerQuizzesController.submitAttempt(
+      'quiz-1',
+      {
+        answers: [
+          { questionId: 'q-1', selectedOptionIndex: 0 },
+          { questionId: 'q-2', selectedOptionIndex: 1 },
+        ],
+      },
+      learnerUser,
+    );
+
+    expect(result.score).toBe(50);
+    expect(result.passed).toBe(false);
+    expect(result.lessonMarkedComplete).toBe(false);
+    expect(result.results[1]).toMatchObject({
+      questionId: 'q-2',
+      isCorrect: false,
+      correctOptionIndex: 2,
+      explanation: 'C is right.',
+    });
+    expect(mockMarkLessonCompleted).not.toHaveBeenCalled();
+  });
+
+  it('should block non-enrolled learners from submitting a quiz attempt', async () => {
+    mockQuizFindUnique.mockResolvedValue({
+      id: 'quiz-1',
+      lessonId: 'lesson-1',
+      courseId: 'course-1',
+      title: 'Tokens Quiz',
+      passMark: 70,
+      deletedAt: null,
+      lesson: {
+        id: 'lesson-1',
+        isPreview: false,
+        isPublished: true,
+        deletedAt: null,
+      },
+      course: { instructor: { userId: instructorUser.id } },
+      questions: [
+        {
+          id: 'q-1',
+          questionText: 'Q1',
+          options: ['A', 'B'],
+          correctOptionIndex: 0,
+          explanation: null,
+          position: 1,
+        },
+      ],
+    });
+    mockEnrolmentFindUnique.mockResolvedValue(null);
+
+    await expect(
+      controller.submitAttempt(
+        'quiz-1',
+        { answers: [{ questionId: 'q-1', selectedOptionIndex: 0 }] },
+        learnerUser,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('should return attempt history with bestScore and hasPassed via both canonical and learner alias routes', async () => {
+    const t2 = new Date('2026-12-03T18:10:00.000Z');
+    const t1 = new Date('2026-12-03T18:00:00.000Z');
+    mockQuizFindUnique.mockResolvedValue({
+      id: 'quiz-1',
+      lessonId: 'lesson-1',
+      courseId: 'course-1',
+      passMark: 70,
+      deletedAt: null,
+      lesson: { id: 'lesson-1', isPreview: false, deletedAt: null },
+      course: { instructor: { userId: instructorUser.id } },
+    });
+    mockEnrolmentFindUnique.mockResolvedValue({
+      id: 'enr-1',
+      status: EnrolmentStatus.ACTIVE,
+    });
+    mockAttemptFindMany.mockResolvedValue([
+      { id: 'att-2', score: 85, passed: true, xpAwarded: 0, attemptedAt: t2 },
+      { id: 'att-1', score: 50, passed: false, xpAwarded: 0, attemptedAt: t1 },
+    ]);
+
+    const history = await learnerQuizzesController.getAttempts(
+      'quiz-1',
+      learnerUser,
+    );
+
+    expect(history.attemptsCount).toBe(2);
+    expect(history.bestScore).toBe(85);
+    expect(history.hasPassed).toBe(true);
+    expect(history.latestAttempt?.id).toBe('att-2');
+    expect(history.attempts).toHaveLength(2);
   });
 });

@@ -23,6 +23,7 @@ import { Roles } from '../../common/decorators/roles.decorator.js';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../../common/decorators/current-user.decorator.js';
 import { SaveLessonQuizDto } from './dto/save-quiz.dto.js';
+import { SubmitQuizAttemptDto } from './dto/submit-quiz-attempt.dto.js';
 
 @ApiTags('Quizzes')
 @Controller('quizzes')
@@ -123,5 +124,47 @@ export class QuizzesController {
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.quizzesService.deleteQuiz(quizId, user.id, user.role);
+  }
+
+  @Post(':quizId/attempt')
+  @ApiBearerAuth()
+  @Roles(Role.LEARNER, Role.INSTRUCTOR, Role.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Submit answers for a quiz, get immediate score & explanations, and auto-complete lesson if passed (SCRUM-61/62)',
+  })
+  @ApiParam({ name: 'quizId', description: 'Quiz UUID' })
+  @ApiResponse({
+    status: 200,
+    description: 'Quiz graded with per-question results and explanations',
+  })
+  @ApiResponse({ status: 400, description: 'QUIZ_HAS_NO_QUESTIONS' })
+  @ApiResponse({ status: 403, description: 'ENROLMENT_REQUIRED' })
+  @ApiResponse({ status: 404, description: 'QUIZ_NOT_FOUND' })
+  submitAttempt(
+    @Param('quizId') quizId: string,
+    @Body() dto: SubmitQuizAttemptDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.quizzesService.submitAttempt(quizId, user.id, user.role, dto);
+  }
+
+  @Get(':quizId/attempts')
+  @ApiBearerAuth()
+  @Roles(Role.LEARNER, Role.INSTRUCTOR, Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'Get current learner attempt history and best score for a quiz (SCRUM-61)',
+  })
+  @ApiParam({ name: 'quizId', description: 'Quiz UUID' })
+  @ApiResponse({ status: 200, description: 'Quiz attempt history returned' })
+  @ApiResponse({ status: 403, description: 'ENROLMENT_REQUIRED' })
+  @ApiResponse({ status: 404, description: 'QUIZ_NOT_FOUND' })
+  getAttempts(
+    @Param('quizId') quizId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.quizzesService.getAttempts(quizId, user.id, user.role);
   }
 }

@@ -21,6 +21,7 @@ import { Roles } from '../../common/decorators/roles.decorator.js';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../../common/decorators/current-user.decorator.js';
 import { EnrollCourseDto } from './dto/enroll-course.dto.js';
+import { UpdateLessonProgressDto } from './dto/lesson-progress.dto.js';
 
 @ApiTags('Learner')
 @Controller('learner')
@@ -106,6 +107,52 @@ export class LearnerController {
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.learnerService.enrollInCourse(user.id, dto.courseId, user.role);
+  }
+
+  @Post('lessons/:lessonId/progress')
+  @ApiBearerAuth()
+  @Roles(Role.LEARNER, Role.INSTRUCTOR, Role.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Sync video watch-time heartbeat and auto-complete lesson at 90% watched (SCRUM-63/64)',
+  })
+  @ApiParam({ name: 'lessonId', description: 'Lesson UUID' })
+  @ApiResponse({ status: 200, description: 'Watch progress saved' })
+  @ApiResponse({ status: 403, description: 'ENROLMENT_REQUIRED' })
+  @ApiResponse({ status: 404, description: 'LESSON_NOT_FOUND' })
+  updateLessonProgress(
+    @Param('lessonId') lessonId: string,
+    @Body() dto: UpdateLessonProgressDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.learnerService.updateLessonProgress(
+      user.id,
+      lessonId,
+      dto.watchTime,
+    );
+  }
+
+  @Post('lessons/:lessonId/complete')
+  @ApiBearerAuth()
+  @Roles(Role.LEARNER, Role.INSTRUCTOR, Role.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Mark a lesson complete and recalculate course progress percentage (SCRUM-63/64)',
+  })
+  @ApiParam({ name: 'lessonId', description: 'Lesson UUID' })
+  @ApiResponse({
+    status: 200,
+    description: 'Lesson marked complete and course progress recalculated',
+  })
+  @ApiResponse({ status: 403, description: 'ENROLMENT_REQUIRED' })
+  @ApiResponse({ status: 404, description: 'LESSON_NOT_FOUND' })
+  completeLesson(
+    @Param('lessonId') lessonId: string,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.learnerService.markLessonCompleted(user.id, lessonId);
   }
 
   @Get('lessons/:lessonId/materials')

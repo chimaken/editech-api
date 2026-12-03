@@ -325,6 +325,281 @@ export class LearnerService {
   }
 
   /**
+   * SCRUM-63 / SCRUM-64: Mark a lesson complete and recalculate course progress percentage.
+   * Transitions enrolment status to COMPLETED when 100% of published lessons are completed.
+   * Single source of truth reused by both POST /learner/lessons/:lessonId/complete and passing quizzes.
+   */
+  async markLessonCompleted(
+    learnerId: string,
+    lessonId: string,
+    watchTime?: number,
+  ) {
+    const lesson = await this.prisma.lesson.findUnique({
+      where: { id: lessonId },
+      select: {
+        id: true,
+        courseId: true,
+        isPublished: true,
+        deletedAt: true,
+      },
+    });
+
+    if (!lesson || lesson.deletedAt !== null || !lesson.isPublished) {
+      throw new NotFoundException({
+        code: 'LESSON_NOT_FOUND',
+        message: `Lesson '${lessonId}' not found`,
+      });
+    }
+
+    const enrolment = await this.prisma.enrolment.findUnique({
+      where: {
+        learnerId_courseId: {
+          learnerId,
+          courseId: lesson.courseId,
+        },
+      },
+    });
+
+    if (
+      !enrolment ||
+      (enrolment.status !== EnrolmentStatus.ACTIVE &&
+        enrolment.status !== EnrolmentStatus.COMPLETED)
+    ) {
+      throw new ForbiddenException({
+        code: 'ENROLMENT_REQUIRED',
+        message: 'You must be enrolled in this course to track lesson progress',
+      });
+    }
+
+    return this.persistLessonCompletion(
+      learnerId,
+      lesson.id,
+      lesson.courseId,
+      enrolment,
+      watchTime,
+    );
+  }
+
+  private async persistLessonCompletion(
+    learnerId: string,
+    lessonId: string,
+    courseId: string,
+    enrolment: {
+      id: string;
+      status: EnrolmentStatus;
+      completedAt: Date | null;
+    },
+    watchTime?: number,
+  ) {
+    const now = new Date();
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.lessonProgress.findUnique({
+        where: {
+          learnerId_lessonId: {
+            learnerId,
+            lessonId,
+          },
+        },
+      });
+
+      const completedAt = existing?.completedAt ?? now;
+      const nextWatchTime =
+        watchTime !== undefined ? watchTime : (existing?.watchTime ?? 0);
+
+      await tx.lessonProgress.upsert({
+        where: {
+          learnerId_lessonId: {
+            learnerId,
+            lessonId,
+          },
+        },
+        create: {
+          learnerId,
+          lessonId,
+          courseId,
+          enrolmentId: enrolment.id,
+          watchTime: nextWatchTime,
+          isCompleted: true,
+          completedAt,
+          lastWatchedAt: now,
+        },
+        update: {
+          watchTime: nextWatchTime,
+          isCompleted: true,
+          completedAt,
+          lastWatchedAt: now,
+        },
+      });
+
+      const [totalLessons, completedLessons] = await Promise.all([
+        tx.lesson.count({
+          where: {
+            courseId,
+            isPublished: true,
+            deletedAt: null,
+          },
+        }),
+        tx.lessonProgress.count({
+          where: {
+            learnerId,
+            courseId,
+            isCompleted: true,
+            lesson: {
+              isPublished: true,
+              deletedAt: null,
+            },
+          },
+        }),
+      ]);
+
+      const progress =
+        totalLessons > 0
+          ? Math.min(
+              100,
+              Number(((completedLessons / totalLessons) * 100).toFixed(2)),
+            )
+          : 0;
+      const isCourseComplete =
+        totalLessons > 0 && completedLessons >= totalLessons;
+      const nextStatus = isCourseComplete
+        ? EnrolmentStatus.COMPLETED
+        : enrolment.status;
+
+      await tx.enrolment.update({
+        where: { id: enrolment.id },
+        data: {
+          progress,
+          ...(isCourseComplete
+            ? {
+                status: EnrolmentStatus.COMPLETED,
+                completedAt: enrolment.completedAt ?? now,
+              }
+            : {}),
+        },
+      });
+
+      return {
+        lessonId,
+        courseId,
+        isCompleted: true,
+        completedAt,
+        completedLessons,
+        totalLessons,
+        courseProgress: progress,
+        courseProgressPercentage: Math.round(progress),
+        enrolmentStatus: nextStatus,
+      };
+    });
+
+    this.logger.log(
+      `Lesson ${lessonId} completed for learner ${learnerId} — course ${courseId} progress: ${result.courseProgressPercentage}% (${result.enrolmentStatus})`,
+    );
+
+    return result;
+  }
+
+  /**
+   * SCRUM-63 / SCRUM-64: Save video watch-time heartbeat and auto-complete at >= 90% watched.
+   */
+  async updateLessonProgress(
+    learnerId: string,
+    lessonId: string,
+    watchTime: number,
+  ) {
+    const lesson = await this.prisma.lesson.findUnique({
+      where: { id: lessonId },
+      select: {
+        id: true,
+        courseId: true,
+        videoDuration: true,
+        isPublished: true,
+        deletedAt: true,
+      },
+    });
+
+    if (!lesson || lesson.deletedAt !== null || !lesson.isPublished) {
+      throw new NotFoundException({
+        code: 'LESSON_NOT_FOUND',
+        message: `Lesson '${lessonId}' not found`,
+      });
+    }
+
+    const enrolment = await this.prisma.enrolment.findUnique({
+      where: {
+        learnerId_courseId: {
+          learnerId,
+          courseId: lesson.courseId,
+        },
+      },
+    });
+
+    if (
+      !enrolment ||
+      (enrolment.status !== EnrolmentStatus.ACTIVE &&
+        enrolment.status !== EnrolmentStatus.COMPLETED)
+    ) {
+      throw new ForbiddenException({
+        code: 'ENROLMENT_REQUIRED',
+        message: 'You must be enrolled in this course to track lesson progress',
+      });
+    }
+
+    const reachedAutoComplete =
+      typeof lesson.videoDuration === 'number' &&
+      lesson.videoDuration > 0 &&
+      watchTime >= lesson.videoDuration * 0.9;
+
+    if (reachedAutoComplete) {
+      const completed = await this.persistLessonCompletion(
+        learnerId,
+        lesson.id,
+        lesson.courseId,
+        enrolment,
+        watchTime,
+      );
+      return {
+        lessonId: completed.lessonId,
+        watchTime,
+        isCompleted: true,
+        courseProgressPercentage: completed.courseProgressPercentage,
+        enrolmentStatus: completed.enrolmentStatus,
+      };
+    }
+
+    const now = new Date();
+    const progressRow = await this.prisma.lessonProgress.upsert({
+      where: {
+        learnerId_lessonId: {
+          learnerId,
+          lessonId: lesson.id,
+        },
+      },
+      create: {
+        learnerId,
+        lessonId: lesson.id,
+        courseId: lesson.courseId,
+        enrolmentId: enrolment.id,
+        watchTime,
+        isCompleted: false,
+        lastWatchedAt: now,
+      },
+      update: {
+        watchTime,
+        lastWatchedAt: now,
+      },
+    });
+
+    return {
+      lessonId: lesson.id,
+      watchTime: progressRow.watchTime,
+      isCompleted: progressRow.isCompleted,
+      courseProgressPercentage: Math.round(Number(enrolment.progress)),
+      enrolmentStatus: enrolment.status,
+    };
+  }
+
+  /**
    * SCRUM-36 AC #3: Retrieve downloadable supporting materials (PDF / slides) for a lesson
    * for enrolled learners, preview lessons, course instructors, or admins.
    */
