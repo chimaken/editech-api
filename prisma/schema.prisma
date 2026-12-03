@@ -24,6 +24,7 @@ enum UserStatus {
   ACTIVE
   SUSPENDED
   PENDING
+  DELETED
 }
 
 enum SkillLevel {

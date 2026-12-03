@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { verifyToken } from '@clerk/backend';
-import { Role, UserStatus } from '@prisma/client';
+import { UserStatus } from '@prisma/client';
 import { Request } from 'express';
 import { PrismaService } from '../../modules/prisma/prisma.service.js';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator.js';
@@ -61,51 +61,24 @@ export class ClerkAuthGuard implements CanActivate {
         });
       }
 
-      // Resolve user from Postgres database
-      let user = await this.prisma.user.findUnique({
+      const user = await this.prisma.user.findUnique({
         where: { clerkId },
       });
 
-      // Auto-provision if user exists in Clerk but hasn't synced via webhook yet
       if (!user) {
-        const email =
-          (claims.email as string) || `${clerkId}@createch.placeholder`;
-        const firstName = (claims.firstName as string) || '';
-        const lastName = (claims.lastName as string) || '';
-        const rawRole = (claims.role as string)?.toUpperCase();
-        const role = rawRole === 'INSTRUCTOR' ? Role.INSTRUCTOR : Role.LEARNER;
+        if (isPublic) {
+          return true;
+        }
+        throw new UnauthorizedException({
+          code: 'USER_NOT_PROVISIONED',
+          message: 'User account has not been provisioned yet.',
+        });
+      }
 
-        user = await this.prisma.user.create({
-          data: {
-            clerkId,
-            email,
-            firstName,
-            lastName,
-            role,
-            status: UserStatus.ACTIVE,
-            learnerProfile: {
-              create: {
-                totalXp: 0,
-                currentLevel: 1,
-                streakDays: 0,
-              },
-            },
-            streakRecord: {
-              create: {
-                currentStreak: 0,
-                longestStreak: 0,
-              },
-            },
-            ...(role === Role.INSTRUCTOR
-              ? {
-                  instructorProfile: {
-                    create: {
-                      status: 'PENDING',
-                    },
-                  },
-                }
-              : {}),
-          },
+      if (user.status === UserStatus.DELETED || user.deletedAt !== null) {
+        throw new ForbiddenException({
+          code: 'USER_DELETED',
+          message: 'This account has been deleted.',
         });
       }
 
@@ -130,7 +103,10 @@ export class ClerkAuthGuard implements CanActivate {
       request.user = authenticatedUser;
       return true;
     } catch (err) {
-      if (err instanceof ForbiddenException) {
+      if (
+        err instanceof ForbiddenException ||
+        err instanceof UnauthorizedException
+      ) {
         throw err;
       }
 
