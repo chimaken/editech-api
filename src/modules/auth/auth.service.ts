@@ -217,11 +217,7 @@ export class AuthService {
     }
   }
 
-  private async syncClerkMetadata(
-    clerkId: string,
-    role: Role,
-    status: UserStatus,
-  ) {
+  async syncClerkMetadata(clerkId: string, role: Role, status: UserStatus) {
     try {
       await this.clerk.users.updateUserMetadata(clerkId, {
         publicMetadata: { role, status },
