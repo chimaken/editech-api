@@ -3,14 +3,19 @@ import {
   Logger,
   BadRequestException,
   NotFoundException,
+  ConflictException,
 } from '@nestjs/common';
-import { Role, UserStatus, InstructorStatus } from '@prisma/client';
+import { Role, UserStatus, InstructorStatus, Prisma } from '@prisma/client';
 import { createClerkClient } from '@clerk/backend';
 import { Webhook } from 'svix';
 import { PrismaService } from '../prisma/prisma.service.js';
 
 export type ProfileStatus =
-  'PENDING_ONBOARDING' | 'PENDING_APPROVAL' | 'ACTIVE' | 'SUSPENDED';
+  | 'PENDING_ONBOARDING'
+  | 'PENDING_APPROVAL'
+  | 'ACTIVE'
+  | 'SUSPENDED'
+  | 'DELETED';
 
 interface ClerkEmailAddress {
   email_address: string;
@@ -42,6 +47,111 @@ export class AuthService {
 
   getHealth() {
     return { status: 'ok', module: 'auth' };
+  }
+
+  private buildArchivedEmail(originalEmail: string, userId: string): string {
+    if (originalEmail.startsWith('deleted_')) {
+      return originalEmail;
+    }
+    return `deleted_${Date.now()}_${userId.slice(0, 8)}_${originalEmail}`;
+  }
+
+  private isClerkNotFoundError(err: unknown): boolean {
+    if (typeof err !== 'object' || err === null) return false;
+    const status =
+      'status' in err ? (err as { status?: unknown }).status : undefined;
+    if (status === 404) return true;
+    const errors =
+      'errors' in err && Array.isArray((err as { errors?: unknown }).errors)
+        ? (err as { errors: Array<{ code?: string }> }).errors
+        : [];
+    return errors.some(
+      (e) => e.code === 'resource_not_found' || e.code === 'user_not_found',
+    );
+  }
+
+  /**
+   * Releases an email held by a deleted or stale DB row whose Clerk account no longer exists.
+   * Preserves the old DB row (status=DELETED, archived email) for audit/payment integrity,
+   * while refusing to overwrite an active or admin-suspended Clerk user.
+   */
+  async releaseStaleEmailIfDeleted(
+    email: string,
+    incomingClerkId: string,
+  ): Promise<void> {
+    const existingByEmail = await this.prisma.user.findUnique({
+      where: { email },
+    });
+
+    if (!existingByEmail || existingByEmail.clerkId === incomingClerkId) {
+      return;
+    }
+
+    const alreadyDeleted =
+      existingByEmail.deletedAt !== null ||
+      existingByEmail.status === UserStatus.DELETED;
+
+    if (alreadyDeleted) {
+      const archivedEmail = this.buildArchivedEmail(
+        existingByEmail.email,
+        existingByEmail.id,
+      );
+      await this.prisma.user.update({
+        where: { id: existingByEmail.id },
+        data: {
+          status: UserStatus.DELETED,
+          deletedAt: existingByEmail.deletedAt ?? new Date(),
+          email: archivedEmail,
+        },
+      });
+      this.logger.log(
+        `Archived email on deleted DB user ${existingByEmail.id} (${existingByEmail.clerkId}) to allow re-registration for ${incomingClerkId}`,
+      );
+      return;
+    }
+
+    // Old row is not marked deleted in DB — verify against Clerk (source of truth)
+    let oldStillExistsInClerk = true;
+    try {
+      const oldClerkUser = await this.clerk.users.getUser(
+        existingByEmail.clerkId,
+      );
+      oldStillExistsInClerk = Boolean(oldClerkUser);
+    } catch (err) {
+      if (this.isClerkNotFoundError(err)) {
+        oldStillExistsInClerk = false;
+      } else {
+        this.logger.error(
+          `Failed to verify existing Clerk user ${existingByEmail.clerkId} during email collision check`,
+          err,
+        );
+        throw err;
+      }
+    }
+
+    if (!oldStillExistsInClerk) {
+      const archivedEmail = this.buildArchivedEmail(
+        existingByEmail.email,
+        existingByEmail.id,
+      );
+      await this.prisma.user.update({
+        where: { id: existingByEmail.id },
+        data: {
+          status: UserStatus.DELETED,
+          deletedAt: new Date(),
+          email: archivedEmail,
+        },
+      });
+      this.logger.warn(
+        `Marked stale DB user ${existingByEmail.id} (old clerkId ${existingByEmail.clerkId} absent from Clerk) as DELETED and released email for ${incomingClerkId}`,
+      );
+      return;
+    }
+
+    throw new ConflictException({
+      code: 'EMAIL_ALREADY_IN_USE',
+      message: 'An active or suspended account with this email already exists.',
+    });
   }
 
   /**
@@ -102,6 +212,9 @@ export class AuthService {
           return { synced: true, message: 'User already exists' };
         }
 
+        // Release email if previously held by a deleted/stale Clerk user
+        await this.releaseStaleEmailIfDeleted(primaryEmail, clerkId);
+
         // SECURITY: ADMIN role is strictly prohibited from webhook assignment.
         // It can only be assigned directly in the database or via an authenticated Admin API endpoint.
         const rawRole =
@@ -117,39 +230,54 @@ export class AuthService {
 
         const status = UserStatus.ACTIVE;
 
-        await this.prisma.user.create({
-          data: {
-            clerkId,
-            email: primaryEmail,
-            firstName: data.first_name || '',
-            lastName: data.last_name || '',
-            avatarUrl: data.image_url || null,
-            role,
-            status,
-            learnerProfile: {
-              create: {
-                totalXp: 0,
-                currentLevel: 1,
-                streakDays: 0,
+        try {
+          await this.prisma.user.create({
+            data: {
+              clerkId,
+              email: primaryEmail,
+              firstName: data.first_name || '',
+              lastName: data.last_name || '',
+              avatarUrl: data.image_url || null,
+              role,
+              status,
+              learnerProfile: {
+                create: {
+                  totalXp: 0,
+                  currentLevel: 1,
+                  streakDays: 0,
+                },
               },
-            },
-            streakRecord: {
-              create: {
-                currentStreak: 0,
-                longestStreak: 0,
+              streakRecord: {
+                create: {
+                  currentStreak: 0,
+                  longestStreak: 0,
+                },
               },
-            },
-            ...(role === Role.INSTRUCTOR
-              ? {
-                  instructorProfile: {
-                    create: {
-                      status: 'PENDING',
+              ...(role === Role.INSTRUCTOR
+                ? {
+                    instructorProfile: {
+                      create: {
+                        status: 'PENDING',
+                      },
                     },
-                  },
-                }
-              : {}),
-          },
-        });
+                  }
+                : {}),
+            },
+          });
+        } catch (err) {
+          if (
+            err instanceof Prisma.PrismaClientKnownRequestError &&
+            err.code === 'P2002'
+          ) {
+            const raced = await this.prisma.user.findUnique({
+              where: { clerkId },
+            });
+            if (raced) {
+              return { synced: true, message: 'User already exists' };
+            }
+          }
+          throw err;
+        }
 
         // Ensure role and status are written to Clerk publicMetadata so JWT tokens contain them
         try {
@@ -210,16 +338,25 @@ export class AuthService {
         const data = evt.data as { id: string };
         const clerkId = data.id;
 
-        // Phase 13 soft delete policy: preserve records for audit
-        await this.prisma.user.updateMany({
+        // Soft-delete with explicit DELETED status and archive email so the address can re-register cleanly
+        const user = await this.prisma.user.findUnique({
           where: { clerkId },
-          data: {
-            deletedAt: new Date(),
-            status: UserStatus.SUSPENDED,
-          },
         });
 
-        this.logger.log(`Soft-deleted user ${clerkId} from Clerk webhook`);
+        if (user) {
+          await this.prisma.user.update({
+            where: { id: user.id },
+            data: {
+              deletedAt: user.deletedAt ?? new Date(),
+              status: UserStatus.DELETED,
+              email: this.buildArchivedEmail(user.email, user.id),
+            },
+          });
+        }
+
+        this.logger.log(
+          `Soft-deleted user ${clerkId} (status=DELETED, email archived) from Clerk webhook`,
+        );
         return { synced: true };
       }
 
@@ -250,7 +387,9 @@ export class AuthService {
 
     let profileStatus: ProfileStatus;
 
-    if (user.status === UserStatus.SUSPENDED) {
+    if (user.status === UserStatus.DELETED || user.deletedAt !== null) {
+      profileStatus = 'DELETED';
+    } else if (user.status === UserStatus.SUSPENDED) {
       profileStatus = 'SUSPENDED';
     } else if (user.role === Role.ADMIN) {
       profileStatus = 'ACTIVE';
@@ -339,11 +478,11 @@ export class AuthService {
   /**
    * Synchronously and idempotently provision a user during sign-up before token minting.
    * Order of execution:
-   * 1. Check if user already exists in DB.
+   * 1. Check if user already exists in DB by clerkId.
    * 2. Query Clerk for the user. If not in Clerk, throw NotFoundException.
-   * 3. If user exists in DB, ensure ACTIVE status and sync Clerk publicMetadata.
-   * 4. If user does not exist in DB, create user in DB (with learnerProfile, streakRecord,
-   *    and instructorProfile if INSTRUCTOR) and update Clerk publicMetadata with role and status ACTIVE.
+   * 3. If user exists in DB, preserve their real status and sync Clerk publicMetadata.
+   * 4. If user does not exist in DB, release email if held by a deleted/stale Clerk user,
+   *    create user in DB, and update Clerk publicMetadata with role and status ACTIVE.
    */
   async provisionUser(clerkId: string) {
     this.logger.log(`JIT provision requested for clerkId: ${clerkId}`);
@@ -372,18 +511,17 @@ export class AuthService {
       });
     }
 
-    // Step 3: If already in DB, verify status and sync Clerk publicMetadata if necessary
+    // Step 3: If already in DB, sync Clerk publicMetadata preserving the user's real DB status
     if (existingDbUser) {
       this.logger.log(
-        `User with clerkId ${clerkId} already exists in DB with role ${existingDbUser.role}`,
+        `User with clerkId ${clerkId} already exists in DB with role ${existingDbUser.role} and status ${existingDbUser.status}`,
       );
 
-      // Ensure Clerk publicMetadata has role and status: ACTIVE
       try {
         await this.clerk.users.updateUserMetadata(clerkId, {
           publicMetadata: {
             role: existingDbUser.role,
-            status: UserStatus.ACTIVE,
+            status: existingDbUser.status,
           },
         });
       } catch (syncErr) {
@@ -413,6 +551,9 @@ export class AuthService {
       });
     }
 
+    // Free email if held by an old soft-deleted or stale (deleted-in-Clerk) DB user
+    await this.releaseStaleEmailIfDeleted(primaryEmail, clerkId);
+
     // Determine role from metadata (barring ADMIN)
     const rawRole =
       (clerkUser.publicMetadata as Record<string, unknown> | undefined)?.role ||
@@ -429,51 +570,68 @@ export class AuthService {
 
     const status = UserStatus.ACTIVE;
 
-    // Create user in PostgreSQL
-    const newUser = await this.prisma.user.create({
-      data: {
-        clerkId,
-        email: primaryEmail,
-        firstName: clerkUser.firstName || '',
-        lastName: clerkUser.lastName || '',
-        avatarUrl: clerkUser.imageUrl || null,
-        role,
-        status,
-        learnerProfile: {
-          create: {
-            totalXp: 0,
-            currentLevel: 1,
-            streakDays: 0,
+    // Create user in PostgreSQL (handle concurrent creation race with user.created webhook)
+    let newUser;
+    try {
+      newUser = await this.prisma.user.create({
+        data: {
+          clerkId,
+          email: primaryEmail,
+          firstName: clerkUser.firstName || '',
+          lastName: clerkUser.lastName || '',
+          avatarUrl: clerkUser.imageUrl || null,
+          role,
+          status,
+          learnerProfile: {
+            create: {
+              totalXp: 0,
+              currentLevel: 1,
+              streakDays: 0,
+            },
           },
-        },
-        streakRecord: {
-          create: {
-            currentStreak: 0,
-            longestStreak: 0,
+          streakRecord: {
+            create: {
+              currentStreak: 0,
+              longestStreak: 0,
+            },
           },
-        },
-        ...(role === Role.INSTRUCTOR
-          ? {
-              instructorProfile: {
-                create: {
-                  status: 'PENDING',
+          ...(role === Role.INSTRUCTOR
+            ? {
+                instructorProfile: {
+                  create: {
+                    status: 'PENDING',
+                  },
                 },
-              },
-            }
-          : {}),
-      },
-    });
+              }
+            : {}),
+        },
+      });
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
+        const raced = await this.prisma.user.findUnique({ where: { clerkId } });
+        if (raced) {
+          newUser = raced;
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
 
     // Write role and status to Clerk publicMetadata so the JWT token minted on finalize() will include them
     try {
       await this.clerk.users.updateUserMetadata(clerkId, {
         publicMetadata: {
-          role,
-          status,
+          role: newUser.role,
+          status: newUser.status,
         },
       });
       this.logger.log(
-        `Synced role ${role} and status ${status} to Clerk publicMetadata for ${clerkId}`,
+        `Synced role ${newUser.role} and status ${newUser.status} to Clerk publicMetadata for ${clerkId}`,
       );
     } catch (syncErr) {
       this.logger.error(
