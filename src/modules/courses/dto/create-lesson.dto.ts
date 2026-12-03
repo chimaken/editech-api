@@ -52,4 +52,13 @@ export class CreateLessonDto {
   @IsBoolean()
   @IsOptional()
   isPreview?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Set true when saving an unreviewed AI-generated lesson (marks it "AI-Generated — Pending Review")',
+    default: false,
+  })
+  @IsBoolean()
+  @IsOptional()
+  aiGenerated?: boolean;
 }

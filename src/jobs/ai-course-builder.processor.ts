@@ -4,7 +4,7 @@ import type { Job } from 'bullmq';
 import { QUEUE_NAMES, JOB_NAMES } from '../modules/queue/queue.constants.js';
 import { PrismaService } from '../modules/prisma/prisma.service.js';
 import { AiService } from '../modules/ai/ai.service.js';
-import { CourseStatus, LessonType } from '@prisma/client';
+import { CourseStatus, LessonType, AiReviewStatus } from '@prisma/client';
 
 export interface AiCourseBuilderJobPayload {
   prompt: string;
@@ -81,6 +81,7 @@ export class AiCourseBuilderProcessor extends WorkerHost {
               courseId: course.id,
               title: sec.title,
               position: sec.position,
+              aiReviewStatus: AiReviewStatus.PENDING_REVIEW,
             },
           });
 
@@ -99,6 +100,7 @@ export class AiCourseBuilderProcessor extends WorkerHost {
                 content:
                   les.type === LessonType.TEXT ? les.contentSummary : null,
                 isPublished: false,
+                aiReviewStatus: AiReviewStatus.PENDING_REVIEW,
               },
             });
 
@@ -109,6 +111,7 @@ export class AiCourseBuilderProcessor extends WorkerHost {
                   lessonId: lesson.id,
                   title: `${les.title} Evaluation`,
                   passMark: 70,
+                  aiReviewStatus: AiReviewStatus.PENDING_REVIEW,
                 },
               });
 

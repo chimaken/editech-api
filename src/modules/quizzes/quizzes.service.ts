@@ -5,7 +5,7 @@ import {
   BadRequestException,
   Logger,
 } from '@nestjs/common';
-import { Role, EnrolmentStatus } from '@prisma/client';
+import { Role, EnrolmentStatus, AiReviewStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { SaveLessonQuizDto } from './dto/save-quiz.dto.js';
 
@@ -19,9 +19,23 @@ export class QuizzesService {
     return { status: 'ok', module: 'quizzes' };
   }
 
+  private formatAiReview(
+    status: AiReviewStatus = AiReviewStatus.NONE,
+    reviewedAt: Date | null = null,
+  ) {
+    const isPendingAiReview = status === AiReviewStatus.PENDING_REVIEW;
+    return {
+      aiReviewStatus: status,
+      isPendingAiReview,
+      reviewLabel: isPendingAiReview ? 'AI-Generated — Pending Review' : null,
+      aiReviewedAt: reviewedAt,
+    };
+  }
+
   /**
-   * SCRUM-45: Save only instructor-approved quiz questions for a lesson.
+   * SCRUM-45 / SCRUM-47: Save instructor-approved quiz questions for a lesson.
    * Upserts the lesson's quiz and replaces active questions atomically.
+   * Saving reviewed/edited questions automatically clears PENDING_REVIEW unless aiPendingReview=true.
    */
   async saveLessonQuiz(
     lessonId: string,
@@ -63,6 +77,11 @@ export class QuizzesService {
       }
     }
 
+    const nextReviewStatus = dto.aiPendingReview
+      ? AiReviewStatus.PENDING_REVIEW
+      : AiReviewStatus.APPROVED;
+    const nextReviewedAt = dto.aiPendingReview ? null : new Date();
+
     const saved = await this.prisma.$transaction(async (tx) => {
       let quiz = await tx.quiz.findFirst({
         where: { lessonId, deletedAt: null },
@@ -74,6 +93,8 @@ export class QuizzesService {
           data: {
             title: dto.title ?? quiz.title ?? `${lesson.title} Quiz`,
             passMark: dto.passMark ?? quiz.passMark,
+            aiReviewStatus: nextReviewStatus,
+            aiReviewedAt: nextReviewedAt,
           },
         });
 
@@ -88,6 +109,8 @@ export class QuizzesService {
             courseId: lesson.courseId,
             title: dto.title ?? `${lesson.title} Quiz`,
             passMark: dto.passMark ?? 70,
+            aiReviewStatus: nextReviewStatus,
+            aiReviewedAt: nextReviewedAt,
           },
         });
       }
@@ -114,6 +137,7 @@ export class QuizzesService {
         title: quiz.title,
         passMark: quiz.passMark,
         createdAt: quiz.createdAt,
+        ...this.formatAiReview(quiz.aiReviewStatus, quiz.aiReviewedAt),
         questionsCount: createdQuestions.length,
         questions: createdQuestions.map((q) => ({
           id: q.id,
@@ -202,6 +226,9 @@ export class QuizzesService {
       courseId: quiz.courseId,
       title: quiz.title,
       passMark: quiz.passMark,
+      ...(isOwnerOrAdmin
+        ? this.formatAiReview(quiz.aiReviewStatus, quiz.aiReviewedAt)
+        : {}),
       questionsCount: quiz.questions.length,
       questions: quiz.questions.map((q) => ({
         id: q.id,

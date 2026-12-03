@@ -12,6 +12,7 @@ import {
   CourseStatus,
   InstructorStatus,
   EnrolmentStatus,
+  AiReviewStatus,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CourseQueryDto } from './dto/course-query.dto.js';
@@ -20,7 +21,10 @@ import { CreateReviewDto } from './dto/create-review.dto.js';
 import { CreateCourseDto } from './dto/create-course.dto.js';
 import { UpdateCourseDto } from './dto/update-course.dto.js';
 import { CreateSectionDto } from './dto/create-section.dto.js';
+import { UpdateSectionDto } from './dto/update-section.dto.js';
 import { CreateLessonDto } from './dto/create-lesson.dto.js';
+import { UpdateLessonDto } from './dto/update-lesson.dto.js';
+import { ApproveAiReviewDto } from './dto/approve-ai-review.dto.js';
 import { MeilisearchService } from '../search/meilisearch.service.js';
 
 @Injectable()
@@ -740,6 +744,23 @@ export class CoursesService {
 
   private static readonly MIN_PAID_PRICE_NGN = 1000;
   private static readonly MAX_PAID_PRICE_NGN = 5000000;
+  private static readonly AI_PENDING_REVIEW_LABEL =
+    'AI-Generated — Pending Review';
+
+  private formatAiReview(
+    status: AiReviewStatus = AiReviewStatus.NONE,
+    reviewedAt: Date | null = null,
+  ) {
+    const isPendingAiReview = status === AiReviewStatus.PENDING_REVIEW;
+    return {
+      aiReviewStatus: status,
+      isPendingAiReview,
+      reviewLabel: isPendingAiReview
+        ? CoursesService.AI_PENDING_REVIEW_LABEL
+        : null,
+      aiReviewedAt: reviewedAt,
+    };
+  }
 
   /**
    * SCRUM-38: Validate Naira pricing range (0 for free, or 1,000–5,000,000 NGN)
@@ -871,6 +892,67 @@ export class CoursesService {
       });
     }
 
+    let pendingAiReviewCount = 0;
+
+    const sections = course.sections.map((section) => {
+      if (section.aiReviewStatus === AiReviewStatus.PENDING_REVIEW) {
+        pendingAiReviewCount += 1;
+      }
+
+      return {
+        id: section.id,
+        title: section.title,
+        position: section.position,
+        ...this.formatAiReview(section.aiReviewStatus, section.aiReviewedAt),
+        lessons: section.lessons.map((lesson) => {
+          if (lesson.aiReviewStatus === AiReviewStatus.PENDING_REVIEW) {
+            pendingAiReviewCount += 1;
+          }
+
+          const quiz = lesson.quizzes[0];
+          if (quiz?.aiReviewStatus === AiReviewStatus.PENDING_REVIEW) {
+            pendingAiReviewCount += 1;
+          }
+
+          return {
+            id: lesson.id,
+            title: lesson.title,
+            position: lesson.position,
+            type: lesson.type,
+            videoUrl: lesson.videoUrl,
+            videoDuration: lesson.videoDuration || 0,
+            videoStatus: lesson.videoStatus,
+            videoQualities: lesson.videoQualities,
+            videoError: lesson.videoError,
+            content: lesson.content,
+            isPreview: lesson.isPreview,
+            isPublished: lesson.isPublished,
+            ...this.formatAiReview(lesson.aiReviewStatus, lesson.aiReviewedAt),
+            materials: lesson.materials.map((m) => ({
+              id: m.id,
+              title: m.title,
+              fileName: m.fileName,
+              fileUrl: m.fileUrl,
+              mimeType: m.mimeType,
+              fileSize: m.fileSize,
+            })),
+            quiz: quiz
+              ? {
+                  id: quiz.id,
+                  title: quiz.title,
+                  passMark: quiz.passMark,
+                  questionsCount: quiz._count.questions,
+                  ...this.formatAiReview(
+                    quiz.aiReviewStatus,
+                    quiz.aiReviewedAt,
+                  ),
+                }
+              : null,
+          };
+        }),
+      };
+    });
+
     return {
       id: course.id,
       title: course.title,
@@ -889,41 +971,8 @@ export class CoursesService {
       enrolmentCount: course.enrolmentCount,
       averageRating: Number(course.averageRating),
       reviewCount: course.reviewCount,
-      sections: course.sections.map((section) => ({
-        id: section.id,
-        title: section.title,
-        position: section.position,
-        lessons: section.lessons.map((lesson) => ({
-          id: lesson.id,
-          title: lesson.title,
-          position: lesson.position,
-          type: lesson.type,
-          videoUrl: lesson.videoUrl,
-          videoDuration: lesson.videoDuration || 0,
-          videoStatus: lesson.videoStatus,
-          videoQualities: lesson.videoQualities,
-          videoError: lesson.videoError,
-          content: lesson.content,
-          isPreview: lesson.isPreview,
-          isPublished: lesson.isPublished,
-          materials: lesson.materials.map((m) => ({
-            id: m.id,
-            title: m.title,
-            fileName: m.fileName,
-            fileUrl: m.fileUrl,
-            mimeType: m.mimeType,
-            fileSize: m.fileSize,
-          })),
-          quiz: lesson.quizzes[0]
-            ? {
-                id: lesson.quizzes[0].id,
-                title: lesson.quizzes[0].title,
-                passMark: lesson.quizzes[0].passMark,
-                questionsCount: lesson.quizzes[0]._count.questions,
-              }
-            : null,
-        })),
-      })),
+      pendingAiReviewCount,
+      sections,
     };
   }
 
@@ -1146,6 +1195,7 @@ export class CoursesService {
 
   /**
    * 6.2 POST /api/v1/instructor/courses/:id/submit - Submit course for admin review
+   * SCRUM-47 AC #3: Blocks submission if any AI-generated section, lesson, or quiz is still PENDING_REVIEW.
    */
   async submitCourseForReview(courseId: string, userId: string) {
     const instructor = await this.getInstructorProfileOrThrow(userId);
@@ -1153,7 +1203,13 @@ export class CoursesService {
     const course = await this.prisma.course.findUnique({
       where: { id: courseId },
       include: {
+        sections: {
+          orderBy: { position: 'asc' },
+        },
         lessons: {
+          where: { deletedAt: null },
+        },
+        quizzes: {
           where: { deletedAt: null },
         },
       },
@@ -1187,6 +1243,37 @@ export class CoursesService {
       });
     }
 
+    const pendingSections = (course.sections ?? []).filter(
+      (s) => s.aiReviewStatus === AiReviewStatus.PENDING_REVIEW,
+    );
+    const pendingLessons = course.lessons.filter(
+      (l) => l.aiReviewStatus === AiReviewStatus.PENDING_REVIEW,
+    );
+    const pendingQuizzes = (course.quizzes ?? []).filter(
+      (q) => q.aiReviewStatus === AiReviewStatus.PENDING_REVIEW,
+    );
+
+    if (
+      pendingSections.length > 0 ||
+      pendingLessons.length > 0 ||
+      pendingQuizzes.length > 0
+    ) {
+      throw new UnprocessableEntityException({
+        code: 'COURSE_HAS_UNREVIEWED_AI_CONTENT',
+        message:
+          'Review, edit, or approve all AI-generated outlines and quizzes before publishing this course.',
+        pendingItems: {
+          sections: pendingSections.map((s) => ({ id: s.id, title: s.title })),
+          lessons: pendingLessons.map((l) => ({ id: l.id, title: l.title })),
+          quizzes: pendingQuizzes.map((q) => ({
+            id: q.id,
+            lessonId: q.lessonId,
+            title: q.title,
+          })),
+        },
+      });
+    }
+
     if (course.status === CourseStatus.PENDING) {
       throw new UnprocessableEntityException({
         code: 'COURSE_ALREADY_SUBMITTED',
@@ -1205,6 +1292,139 @@ export class CoursesService {
       message:
         'Your course has been submitted. Expect a decision within 48 hours.',
     };
+  }
+
+  /**
+   * SCRUM-47: POST /api/v1/instructor/courses/:id/ai-review/approve
+   * Explicitly approve specific AI-generated sections/lessons/quizzes or all pending items in a course.
+   */
+  async approveCourseAiContent(
+    courseId: string,
+    userId: string,
+    dto: ApproveAiReviewDto,
+  ) {
+    const instructor = await this.getInstructorProfileOrThrow(userId);
+
+    const course = await this.prisma.course.findUnique({
+      where: { id: courseId },
+    });
+
+    if (!course || course.deletedAt !== null) {
+      throw new NotFoundException({
+        code: 'COURSE_NOT_FOUND',
+        message: 'Course not found',
+      });
+    }
+
+    if (course.instructorId !== instructor.id) {
+      throw new ForbiddenException({
+        code: 'NOT_COURSE_OWNER',
+        message: 'You are not the owner of this course',
+      });
+    }
+
+    const hasIds =
+      (dto.sectionIds?.length ?? 0) > 0 ||
+      (dto.lessonIds?.length ?? 0) > 0 ||
+      (dto.quizIds?.length ?? 0) > 0;
+
+    if (!dto.approveAll && !hasIds) {
+      throw new BadRequestException({
+        code: 'NO_ITEMS_SELECTED',
+        message:
+          'Provide sectionIds, lessonIds, or quizIds to approve, or set approveAll to true.',
+      });
+    }
+
+    const now = new Date();
+
+    const approved = await this.prisma.$transaction(async (tx) => {
+      let sectionsApproved = 0;
+      let lessonsApproved = 0;
+      let quizzesApproved = 0;
+
+      if (dto.approveAll || (dto.sectionIds && dto.sectionIds.length > 0)) {
+        const res = await tx.courseSection.updateMany({
+          where: {
+            courseId,
+            aiReviewStatus: AiReviewStatus.PENDING_REVIEW,
+            ...(dto.approveAll ? {} : { id: { in: dto.sectionIds } }),
+          },
+          data: {
+            aiReviewStatus: AiReviewStatus.APPROVED,
+            aiReviewedAt: now,
+          },
+        });
+        sectionsApproved = res.count;
+      }
+
+      if (dto.approveAll || (dto.lessonIds && dto.lessonIds.length > 0)) {
+        const res = await tx.lesson.updateMany({
+          where: {
+            courseId,
+            deletedAt: null,
+            aiReviewStatus: AiReviewStatus.PENDING_REVIEW,
+            ...(dto.approveAll ? {} : { id: { in: dto.lessonIds } }),
+          },
+          data: {
+            aiReviewStatus: AiReviewStatus.APPROVED,
+            aiReviewedAt: now,
+          },
+        });
+        lessonsApproved = res.count;
+      }
+
+      if (dto.approveAll || (dto.quizIds && dto.quizIds.length > 0)) {
+        const res = await tx.quiz.updateMany({
+          where: {
+            courseId,
+            deletedAt: null,
+            aiReviewStatus: AiReviewStatus.PENDING_REVIEW,
+            ...(dto.approveAll ? {} : { id: { in: dto.quizIds } }),
+          },
+          data: {
+            aiReviewStatus: AiReviewStatus.APPROVED,
+            aiReviewedAt: now,
+          },
+        });
+        quizzesApproved = res.count;
+      }
+
+      const [remainingSections, remainingLessons, remainingQuizzes] =
+        await Promise.all([
+          tx.courseSection.count({
+            where: { courseId, aiReviewStatus: AiReviewStatus.PENDING_REVIEW },
+          }),
+          tx.lesson.count({
+            where: {
+              courseId,
+              deletedAt: null,
+              aiReviewStatus: AiReviewStatus.PENDING_REVIEW,
+            },
+          }),
+          tx.quiz.count({
+            where: {
+              courseId,
+              deletedAt: null,
+              aiReviewStatus: AiReviewStatus.PENDING_REVIEW,
+            },
+          }),
+        ]);
+
+      return {
+        courseId,
+        approved: {
+          sections: sectionsApproved,
+          lessons: lessonsApproved,
+          quizzes: quizzesApproved,
+        },
+        remainingPendingCount:
+          remainingSections + remainingLessons + remainingQuizzes,
+        reviewedAt: now,
+      };
+    });
+
+    return approved;
   }
 
   /**
@@ -1233,16 +1453,77 @@ export class CoursesService {
     }
 
     const position = dto.position ?? course.sections.length + 1;
+    const aiReviewStatus = dto.aiGenerated
+      ? AiReviewStatus.PENDING_REVIEW
+      : AiReviewStatus.NONE;
 
     const section = await this.prisma.courseSection.create({
       data: {
         courseId,
         title: dto.title,
         position,
+        aiReviewStatus,
       },
     });
 
-    return section;
+    return {
+      ...section,
+      ...this.formatAiReview(section.aiReviewStatus, section.aiReviewedAt),
+    };
+  }
+
+  /**
+   * SCRUM-47 AC #2: PATCH /api/v1/instructor/sections/:id
+   * Inline edit section title/position; editing or setting approveAi clears AI-pending label.
+   */
+  async updateSection(
+    sectionId: string,
+    userId: string,
+    dto: UpdateSectionDto,
+  ) {
+    const instructor = await this.getInstructorProfileOrThrow(userId);
+
+    const section = await this.prisma.courseSection.findUnique({
+      where: { id: sectionId },
+      include: { course: true },
+    });
+
+    if (!section || section.course.deletedAt !== null) {
+      throw new NotFoundException({
+        code: 'SECTION_NOT_FOUND',
+        message: 'Section not found',
+      });
+    }
+
+    if (section.course.instructorId !== instructor.id) {
+      throw new ForbiddenException({
+        code: 'NOT_COURSE_OWNER',
+        message: 'You are not the owner of this course',
+      });
+    }
+
+    const shouldApprove =
+      section.aiReviewStatus === AiReviewStatus.PENDING_REVIEW &&
+      (dto.title !== undefined || dto.approveAi === true);
+
+    const updated = await this.prisma.courseSection.update({
+      where: { id: sectionId },
+      data: {
+        ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+        ...(dto.position !== undefined ? { position: dto.position } : {}),
+        ...(shouldApprove
+          ? {
+              aiReviewStatus: AiReviewStatus.APPROVED,
+              aiReviewedAt: new Date(),
+            }
+          : {}),
+      },
+    });
+
+    return {
+      ...updated,
+      ...this.formatAiReview(updated.aiReviewStatus, updated.aiReviewedAt),
+    };
   }
 
   /**
@@ -1274,6 +1555,9 @@ export class CoursesService {
     }
 
     const position = dto.position ?? section.lessons.length + 1;
+    const aiReviewStatus = dto.aiGenerated
+      ? AiReviewStatus.PENDING_REVIEW
+      : AiReviewStatus.NONE;
 
     const lesson = await this.prisma.lesson.create({
       data: {
@@ -1286,6 +1570,7 @@ export class CoursesService {
         videoDuration: dto.videoDuration ?? 0,
         content: dto.content,
         isPreview: dto.isPreview ?? false,
+        aiReviewStatus,
       },
     });
 
@@ -1298,7 +1583,97 @@ export class CoursesService {
       },
     });
 
-    return lesson;
+    return {
+      ...lesson,
+      ...this.formatAiReview(lesson.aiReviewStatus, lesson.aiReviewedAt),
+    };
+  }
+
+  /**
+   * SCRUM-47 AC #2: PATCH /api/v1/instructor/lessons/:id
+   * Inline edit lesson fields; editing or setting approveAi clears AI-pending label.
+   */
+  async updateLesson(lessonId: string, userId: string, dto: UpdateLessonDto) {
+    const instructor = await this.getInstructorProfileOrThrow(userId);
+
+    const lesson = await this.prisma.lesson.findUnique({
+      where: { id: lessonId },
+      include: { course: true },
+    });
+
+    if (
+      !lesson ||
+      lesson.deletedAt !== null ||
+      lesson.course.deletedAt !== null
+    ) {
+      throw new NotFoundException({
+        code: 'LESSON_NOT_FOUND',
+        message: 'Lesson not found',
+      });
+    }
+
+    if (lesson.course.instructorId !== instructor.id) {
+      throw new ForbiddenException({
+        code: 'NOT_COURSE_OWNER',
+        message: 'You are not the owner of this course',
+      });
+    }
+
+    const editedInline =
+      dto.title !== undefined ||
+      dto.content !== undefined ||
+      dto.type !== undefined ||
+      dto.videoUrl !== undefined ||
+      dto.videoDuration !== undefined ||
+      dto.isPreview !== undefined ||
+      dto.isPublished !== undefined;
+
+    const shouldApprove =
+      lesson.aiReviewStatus === AiReviewStatus.PENDING_REVIEW &&
+      (editedInline || dto.approveAi === true);
+
+    const previousDuration = lesson.videoDuration ?? 0;
+    const nextDuration =
+      dto.videoDuration !== undefined ? dto.videoDuration : previousDuration;
+    const durationDelta = nextDuration - previousDuration;
+
+    const updated = await this.prisma.lesson.update({
+      where: { id: lessonId },
+      data: {
+        ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
+        ...(dto.position !== undefined ? { position: dto.position } : {}),
+        ...(dto.type !== undefined ? { type: dto.type } : {}),
+        ...(dto.videoUrl !== undefined ? { videoUrl: dto.videoUrl } : {}),
+        ...(dto.videoDuration !== undefined
+          ? { videoDuration: dto.videoDuration }
+          : {}),
+        ...(dto.content !== undefined ? { content: dto.content } : {}),
+        ...(dto.isPreview !== undefined ? { isPreview: dto.isPreview } : {}),
+        ...(dto.isPublished !== undefined
+          ? { isPublished: dto.isPublished }
+          : {}),
+        ...(shouldApprove
+          ? {
+              aiReviewStatus: AiReviewStatus.APPROVED,
+              aiReviewedAt: new Date(),
+            }
+          : {}),
+      },
+    });
+
+    if (durationDelta !== 0) {
+      await this.prisma.course.update({
+        where: { id: lesson.courseId },
+        data: {
+          totalDuration: { increment: durationDelta },
+        },
+      });
+    }
+
+    return {
+      ...updated,
+      ...this.formatAiReview(updated.aiReviewStatus, updated.aiReviewedAt),
+    };
   }
 
   /**

@@ -45,6 +45,7 @@ Course (Root Container)
   * `position`: Ordered index inside the section (`1, 2, 3...`).
   * `isPreview`: Boolean. If true, non-enrolled users can view/watch as a sample on the public landing page.
   * `isPublished`: Boolean. Allows instructors to draft content without publishing immediately.
+  * `aiReviewStatus` (`AiReviewStatus` enum: `NONE | PENDING_REVIEW | APPROVED`) & `aiReviewedAt` (also present on `CourseSection` and `Quiz`): Tracks AI-generated content (`"AI-Generated — Pending Review"`) until edited inline or approved; blocks `POST /instructor/courses/:id/submit` with `422 COURSE_HAS_UNREVIEWED_AI_CONTENT` while any item remains `PENDING_REVIEW`.
 
 ---
 

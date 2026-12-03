@@ -3,6 +3,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsInt,
+  IsBoolean,
   Min,
   Max,
   IsArray,
@@ -100,4 +101,13 @@ export class SaveLessonQuizDto {
   @ValidateNested({ each: true })
   @Type(() => QuizQuestionInputDto)
   questions: QuizQuestionInputDto[];
+
+  @ApiPropertyOptional({
+    description:
+      'Set true only when saving unreviewed AI-generated questions as a draft pending review (defaults to false, marking saved quiz as reviewed/approved)',
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  aiPendingReview?: boolean;
 }
