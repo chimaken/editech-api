@@ -105,3 +105,78 @@ The player viewport (`/learn/[slug]`) dispatches to specialized renderers:
 * **`<VideoLessonPlayer />`**: HLS adaptive playback (`master.m3u8`) with quality selector (`videoQualities`), speed controls, downloadable lesson materials drawer, and progress tracking.
 * **`<ArticleLessonReader />`**: Clean typography, code syntax highlighter with copy button, reading progress observer, and lesson materials list.
 * **`<QuizLessonAssessment />`**: Question progression, option selection, instant scoring against `passMark`, explanations review, retry flow, and XP reward triggers.
+
+---
+
+## Section B
+### Part A: Lesson Progress & Course Completion (`LearnerModule` — `SCRUM-63` / `SCRUM-64`)
+
+1. **`POST /api/v1/learner/lessons/:lessonId/progress`** *(Video watch-time heartbeat)*
+   - **Body**: `{ watchTime: number }` (`int >= 0`)
+   - **Logic**: Verifies active/completed enrolment → upserts `LessonProgress` (`watchTime`, `lastWatchedAt`). If `lesson.videoDuration > 0` and `watchTime >= 90%` of duration, automatically marks the lesson complete and recalculates course progress.
+   - **Returns**: `{ lessonId, watchTime, isCompleted, courseProgressPercentage, enrolmentStatus }`
+
+2. **`POST /api/v1/learner/lessons/:lessonId/complete`** *(Explicit "Mark Complete" button)*
+   - **Logic**: Idempotent transaction — upserts `LessonProgress` (`isCompleted: true`, `completedAt`), recalculates `enrolments.progress = round((completedPublishedLessons / totalPublishedLessons) * 100, 2)`. When 100% of published lessons are complete, transitions `enrolments.status = COMPLETED` and sets `completedAt`.
+   - **Returns**: `{ lessonId, courseId, isCompleted, completedAt, completedLessons, totalLessons, courseProgress, courseProgressPercentage, enrolmentStatus }`
+
+3. **Hydrate progress & quiz summary on `GET /api/v1/courses/:slug`** *(1 extra query when enrolled)*
+   - Adds `isCompleted`, `watchTime`, and `quiz: { id, title, passMark, questionsCount } | null` onto each unlocked lesson so [player-view.tsx](file:///c:/Users/hp/Documents/editech/editech-web/src/app/(learner)/learn/[slug]/player-view.tsx#L26-L32) restores checkmarks and knows which lessons have quizzes without extra round-trips.
+
+---
+
+### Part B: Quiz Submission, Instant Grading & Retries (`QuizzesModule` — `SCRUM-61` / `SCRUM-62`)
+
+1. **`POST /api/v1/quizzes/:quizId/attempt`** *(plus alias `POST /api/v1/learner/quizzes/:quizId/attempt`)*
+   - **Body**:
+     ```json
+     {
+       "answers": [
+         { "questionId": "uuid-1", "selectedOptionIndex": 0 },
+         { "questionId": "uuid-2", "selectedOptionIndex": 2 }
+       ]
+     }
+     ```
+   - **Logic**:
+     - Verifies active/completed enrolment (or preview lesson / course owner / admin).
+     - Grades all active questions against `QuizQuestion.correctOptionIndex` (unanswered = incorrect).
+     - Computes `score = Math.round((correctCount / totalQuestions) * 100)` and `passed = score >= quiz.passMark`.
+     - Persists a new `QuizAttempt` row — **unlimited retries** (failing never blocks retrying or moving forward in the course).
+     - If `passed === true` and learner is enrolled, calls `LearnerService.markLessonCompleted()` so the quiz lesson is marked complete and `enrolments.progress` updates immediately.
+   - **Returns**:
+     ```json
+     {
+       "attemptId": "...",
+       "quizId": "...",
+       "lessonId": "...",
+       "score": 80,
+       "passMark": 70,
+       "passed": true,
+       "correctCount": 4,
+       "totalQuestions": 5,
+       "lessonMarkedComplete": true,
+       "courseProgressPercentage": 50,
+       "enrolmentStatus": "ACTIVE",
+       "attemptedAt": "...",
+       "results": [
+         {
+           "questionId": "uuid-1",
+           "questionText": "...",
+           "selectedOptionIndex": 0,
+           "correctOptionIndex": 0,
+           "isCorrect": true,
+           "explanation": "..."
+         }
+       ]
+     }
+     ```
+
+2. **`GET /api/v1/quizzes/:quizId/attempts`** *(Attempt history & best score)*
+   - **Returns**: `{ quizId, passMark, attemptsCount, bestScore, hasPassed, latestAttempt, attempts }` (newest first, up to 20).
+
+---
+
+### Clean Boundaries
+- `LearnerService` owns `LessonProgress` & `Enrolment` progress calculation (`markLessonCompleted` is the single source of truth).
+- `QuizzesService` owns grading & `QuizAttempt`, and delegates lesson completion to `LearnerService.markLessonCompleted()` when `passed === true`.
+- `CoursesService.getCourseBySlug` stays read-only and joins `LessonProgress` + `Quiz` summary cleanly.

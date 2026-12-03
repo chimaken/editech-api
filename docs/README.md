@@ -10,7 +10,8 @@ This directory contains lower-level technical specifications, architectural deci
 | :--- | :--- | :--- |
 | [01. Course & Lesson Hierarchy Architecture](./architecture/01-course-and-lesson-structure.md) | Structural hierarchy of Courses, Sections, and Lessons. Details the polymorphic lesson types (`VIDEO`, `TEXT`, `QUIZ`), Editor workflows, and Classroom Player specifications. | `CoursesModule`, `InstructorModule`, `PlayerView`, `CourseStudio` |
 | [02. AI Architecture & Provider Strategy](./architecture/02-ai-system-architecture.md) | Vercel AI SDK integration, Google Gemini free development setup, Dual-Scope Aria Coach, paywall security guardrails, and AI Course Builder workflows. | `AiModule`, `QueueModule`, `CoachView`, `AskAria` |
-| [03. Curriculum & Delivery API Contracts](./contracts/api-contracts-curriculum.md) | Concrete REST endpoint signatures, request payloads, response schemas, and error codes for instructor authoring and learner consumption. | NestJS Controllers, React Query hooks |
+| [03. Curriculum, Quizzes & Progress API Contracts](./contracts/api-contracts-curriculum.md) | Concrete REST endpoint signatures, request payloads, response schemas, and error codes for instructor authoring, Cloudflare R2 media, AI quizzes, learner quiz grading/retries, and lesson progress/completion. | `CoursesModule`, `LearnerModule`, `QuizzesModule`, React Query hooks |
+| [04. Admin Portal & Platform Analytics API Contracts](./contracts/api-contracts-admin.md) | Admin-only REST endpoints for platform overview KPIs, course review queue (approve/reject/unpublish/feature), user suspension & instructor verification, and date-range platform analytics. | `AdminModule`, `AdminOverview`, `CourseReview`, `UserManagement`, `PlatformAnalytics` |
 
 ---
 
