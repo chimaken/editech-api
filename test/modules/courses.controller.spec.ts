@@ -126,6 +126,29 @@ describe('CoursesController', () => {
                 isPreviewMode: true,
                 curriculum: [],
               }),
+            updateSection: jest
+              .fn<(...args: unknown[]) => Promise<unknown>>()
+              .mockResolvedValue({
+                id: 'sec-1',
+                title: 'Updated Section',
+                isPendingAiReview: false,
+                reviewLabel: null,
+              }),
+            updateLesson: jest
+              .fn<(...args: unknown[]) => Promise<unknown>>()
+              .mockResolvedValue({
+                id: 'les-1',
+                title: 'Updated Lesson',
+                isPendingAiReview: false,
+                reviewLabel: null,
+              }),
+            approveCourseAiContent: jest
+              .fn<(...args: unknown[]) => Promise<unknown>>()
+              .mockResolvedValue({
+                courseId: 'course-1',
+                approved: { sections: 1, lessons: 2, quizzes: 1 },
+                remainingPendingCount: 0,
+              }),
           },
         },
         {
@@ -205,5 +228,28 @@ describe('CoursesController', () => {
       'course-1',
       mockUser.id,
     );
+  });
+
+  it('should edit section & lesson inline and approve pending AI content (SCRUM-47)', async () => {
+    const sec = await instructorCoursesController.updateSection(
+      'sec-1',
+      mockUser,
+      { title: 'Updated Section' },
+    );
+    expect(sec).toHaveProperty('reviewLabel', null);
+
+    const les = await instructorCoursesController.updateLesson(
+      'les-1',
+      mockUser,
+      { title: 'Updated Lesson' },
+    );
+    expect(les).toHaveProperty('reviewLabel', null);
+
+    const approved = await instructorCoursesController.approveCourseAiContent(
+      'course-1',
+      mockUser,
+      { approveAll: true },
+    );
+    expect(approved).toHaveProperty('remainingPendingCount', 0);
   });
 });

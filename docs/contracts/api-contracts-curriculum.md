@@ -45,11 +45,14 @@ This document defines the REST API contracts between the NestJS backend (`editec
 }
 ```
 
-### E. Create Section & Lesson
+### E. Create, Edit & Approve Sections and Lessons (`SCRUM-47`)
 * **Routes**:
-  * `POST /api/v1/instructor/courses/:id/sections`
-  * `POST /api/v1/instructor/sections/:id/lessons`
-  * `POST /api/v1/instructor/courses/:id/submit`
+  * `POST /api/v1/instructor/courses/:id/sections` — accepts optional `aiGenerated?: boolean` (marks `PENDING_REVIEW` with `reviewLabel: "AI-Generated — Pending Review"`).
+  * `PATCH /api/v1/instructor/sections/:id` — inline edit `title`/`position` (automatically clears AI-pending label) or pass `{ "approveAi": true }`.
+  * `POST /api/v1/instructor/sections/:id/lessons` — accepts optional `aiGenerated?: boolean`.
+  * `PATCH /api/v1/instructor/lessons/:id` — inline edit `title`, `content`, `type`, `videoUrl`, `videoDuration`, `isPreview`, `isPublished` (automatically clears AI-pending label) or pass `{ "approveAi": true }`.
+  * `POST /api/v1/instructor/courses/:id/ai-review/approve` — approve specific `{ sectionIds?, lessonIds?, quizIds? }` or `{ approveAll: true }` and return `remainingPendingCount`.
+  * `POST /api/v1/instructor/courses/:id/submit` — blocks with `422 COURSE_HAS_UNREVIEWED_AI_CONTENT` (and returns `pendingItems: { sections, lessons, quizzes }`) if any AI-generated section, lesson, or quiz is still `PENDING_REVIEW`.
   * `DELETE /api/v1/instructor/courses/:id`
 
 ---

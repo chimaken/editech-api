@@ -34,10 +34,17 @@ import { Role } from '@prisma/client';
 import { AI_QUOTA_LIMITS, AI_ERROR_CODES } from './ai.constants.js';
 import { TodayUsageResponseDto } from './dto/today-usage.dto.js';
 
+export interface GeneratedCourseScaffoldResponse extends CourseScaffold {
+  aiGenerated: boolean;
+  pendingReview: boolean;
+  reviewLabel: string;
+}
+
 export interface GeneratedLessonQuizResponse extends GeneratedQuiz {
   lessonId: string | null;
   aiGenerated: boolean;
   pendingReview: boolean;
+  reviewLabel: string;
 }
 
 @Injectable()
@@ -198,7 +205,7 @@ export class AiService {
     dto: GenerateCourseDto,
     userId?: string,
     role: Role = Role.INSTRUCTOR,
-  ): Promise<CourseScaffold> {
+  ): Promise<GeneratedCourseScaffoldResponse> {
     if (userId) {
       await this.checkQuota(userId, role);
     }
@@ -239,7 +246,12 @@ export class AiService {
         await this.recordUsage(userId, totalTokens);
       }
 
-      return object;
+      return {
+        ...object,
+        aiGenerated: true,
+        pendingReview: true,
+        reviewLabel: 'AI-Generated — Pending Review',
+      };
     } catch (err: unknown) {
       const errorMessage =
         err instanceof Error ? err.message : 'Unknown generation error';
@@ -369,6 +381,7 @@ export class AiService {
         title: object.title,
         aiGenerated: true,
         pendingReview: true,
+        reviewLabel: 'AI-Generated — Pending Review',
         questions: object.questions,
       };
     } catch (err: unknown) {

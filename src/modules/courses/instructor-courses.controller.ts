@@ -23,7 +23,10 @@ import type { AuthenticatedUser } from '../../common/decorators/current-user.dec
 import { CreateCourseDto } from './dto/create-course.dto.js';
 import { UpdateCourseDto } from './dto/update-course.dto.js';
 import { CreateSectionDto } from './dto/create-section.dto.js';
+import { UpdateSectionDto } from './dto/update-section.dto.js';
 import { CreateLessonDto } from './dto/create-lesson.dto.js';
+import { UpdateLessonDto } from './dto/update-lesson.dto.js';
+import { ApproveAiReviewDto } from './dto/approve-ai-review.dto.js';
 
 @ApiTags('Instructor Courses')
 @ApiBearerAuth()
@@ -111,13 +114,35 @@ export class InstructorCoursesController {
   @ApiResponse({ status: 403, description: 'NOT_COURSE_OWNER' })
   @ApiResponse({
     status: 422,
-    description: 'COURSE_MISSING_THUMBNAIL / COURSE_HAS_NO_LESSONS',
+    description:
+      'COURSE_MISSING_THUMBNAIL / COURSE_HAS_NO_LESSONS / COURSE_HAS_UNREVIEWED_AI_CONTENT',
   })
   async submitCourse(
     @Param('id') id: string,
     @CurrentUser() user: AuthenticatedUser,
   ) {
     return this.coursesService.submitCourseForReview(id, user.id);
+  }
+
+  @Post('courses/:id/ai-review/approve')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Approve specific AI-generated sections, lessons, or quizzes (or all pending items) for a course (SCRUM-47)',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Pending AI content approved and remaining count returned',
+  })
+  @ApiResponse({ status: 400, description: 'NO_ITEMS_SELECTED' })
+  @ApiResponse({ status: 403, description: 'NOT_COURSE_OWNER' })
+  @ApiResponse({ status: 404, description: 'COURSE_NOT_FOUND' })
+  async approveCourseAiContent(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ApproveAiReviewDto,
+  ) {
+    return this.coursesService.approveCourseAiContent(id, user.id, dto);
   }
 
   @Post('courses/:id/sections')
@@ -133,6 +158,22 @@ export class InstructorCoursesController {
     return this.coursesService.addSection(id, user.id, dto);
   }
 
+  @Patch('sections/:id')
+  @ApiOperation({
+    summary:
+      'Edit a section inline (automatically clears AI-pending review label) or approve as-is (SCRUM-47)',
+  })
+  @ApiResponse({ status: 200, description: 'Section updated successfully' })
+  @ApiResponse({ status: 403, description: 'NOT_COURSE_OWNER' })
+  @ApiResponse({ status: 404, description: 'SECTION_NOT_FOUND' })
+  async updateSection(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UpdateSectionDto,
+  ) {
+    return this.coursesService.updateSection(id, user.id, dto);
+  }
+
   @Post('sections/:id/lessons')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Add a new lesson to a course section' })
@@ -144,6 +185,22 @@ export class InstructorCoursesController {
     @Body() dto: CreateLessonDto,
   ) {
     return this.coursesService.addLesson(id, user.id, dto);
+  }
+
+  @Patch('lessons/:id')
+  @ApiOperation({
+    summary:
+      'Edit a lesson inline (automatically clears AI-pending review label) or approve as-is (SCRUM-47)',
+  })
+  @ApiResponse({ status: 200, description: 'Lesson updated successfully' })
+  @ApiResponse({ status: 403, description: 'NOT_COURSE_OWNER' })
+  @ApiResponse({ status: 404, description: 'LESSON_NOT_FOUND' })
+  async updateLesson(
+    @Param('id') id: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: UpdateLessonDto,
+  ) {
+    return this.coursesService.updateLesson(id, user.id, dto);
   }
 
   @Delete('courses/:id')

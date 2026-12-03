@@ -1,4 +1,11 @@
-import { IsString, IsNotEmpty, IsOptional, IsInt, Min } from 'class-validator';
+import {
+  IsString,
+  IsNotEmpty,
+  IsOptional,
+  IsInt,
+  Min,
+  IsBoolean,
+} from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class CreateSectionDto {
@@ -12,4 +19,13 @@ export class CreateSectionDto {
   @Min(1)
   @IsOptional()
   position?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'Set true when saving an unreviewed AI-generated section (marks it "AI-Generated — Pending Review")',
+    default: false,
+  })
+  @IsBoolean()
+  @IsOptional()
+  aiGenerated?: boolean;
 }
