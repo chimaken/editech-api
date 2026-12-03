@@ -237,7 +237,135 @@ This document defines the REST API contracts between the NestJS backend (`editec
 }
 ```
 
-### C. Planned Classroom Progress Endpoints
-* `POST /api/v1/learner/lessons/:lessonId/progress` — Video watch-time heartbeat.
-* `POST /api/v1/learner/lessons/:lessonId/complete` — Mark lesson complete and recalculate course progress.
-* `POST /api/v1/learner/quizzes/:quizId/attempt` — Submit quiz answers, grade against `quiz_questions.correct_option_index`, return `explanation`s and award XP.
+### C. Lesson Progress Heartbeat (`SCRUM-63` / `SCRUM-64`)
+* **Method**: `POST`
+* **Route**: `/api/v1/learner/lessons/:lessonId/progress`
+* **Auth**: `Bearer <token>` (`Role: LEARNER | INSTRUCTOR | ADMIN`, requires `ACTIVE` or `COMPLETED` enrolment)
+* **Behavior**: Saves `watchTime` (seconds) in `lesson_progress`. If `watchTime >= 90%` of `lessons.video_duration`, automatically marks the lesson complete, recalculates `enrolments.progress`, and transitions `enrolments.status` to `COMPLETED` at 100%.
+* **Request Body**:
+```json
+{
+  "watchTime": 580
+}
+```
+* **Response (200 OK)**:
+```json
+{
+  "lessonId": "<lessonId>",
+  "watchTime": 580,
+  "isCompleted": true,
+  "courseProgressPercentage": 50,
+  "enrolmentStatus": "ACTIVE"
+}
+```
+* **Errors**: `403 ENROLMENT_REQUIRED`, `404 LESSON_NOT_FOUND`
+
+### D. Mark Lesson Complete (`SCRUM-63` / `SCRUM-64`)
+* **Method**: `POST`
+* **Route**: `/api/v1/learner/lessons/:lessonId/complete`
+* **Auth**: `Bearer <token>` (`Role: LEARNER | INSTRUCTOR | ADMIN`, requires `ACTIVE` or `COMPLETED` enrolment)
+* **Behavior**: Idempotently marks the lesson complete in `lesson_progress`, recalculates `enrolments.progress = (completedLessons / totalPublishedLessons) * 100`, and transitions `enrolments.status` to `COMPLETED` (with `completedAt`) once 100% of published lessons are completed.
+* **Response (200 OK)**:
+```json
+{
+  "lessonId": "<lessonId>",
+  "courseId": "<courseId>",
+  "isCompleted": true,
+  "completedAt": "2026-12-03T18:30:00.000Z",
+  "completedLessons": 4,
+  "totalLessons": 4,
+  "courseProgress": 100,
+  "courseProgressPercentage": 100,
+  "enrolmentStatus": "COMPLETED"
+}
+```
+* **Errors**: `403 ENROLMENT_REQUIRED`, `404 LESSON_NOT_FOUND`
+
+### E. Hydrated Classroom Progress & Quiz Summary on Course Detail (`GET /api/v1/courses/:slug`)
+* When called with a valid `Bearer <token>` for an enrolled learner, `GET /api/v1/courses/:slug` returns:
+  * `enrolment`: `{ id, status, progress, enrolledAt, completedAt }`
+  * On each lesson: `isCompleted: boolean`, `watchTime: number` (hydrated from `lesson_progress`)
+  * On each unlocked lesson: `quiz: { id, title, passMark, questionsCount } | null`
+
+### F. Submit Quiz Attempt & Instant Grading (`SCRUM-61` / `SCRUM-62`)
+* **Method**: `POST`
+* **Routes**:
+  * `/api/v1/quizzes/:quizId/attempt` (canonical)
+  * `/api/v1/learner/quizzes/:quizId/attempt` (learner alias)
+* **Auth**: `Bearer <token>` (`Role: LEARNER | INSTRUCTOR | ADMIN`, requires enrolment, preview lesson, or course ownership/admin)
+* **Behavior**:
+  * Grades submitted answers against `quiz_questions.correct_option_index` and computes `score = Math.round((correctCount / totalQuestions) * 100)`.
+  * Persists a `quiz_attempts` row with unlimited retries (failing never blocks course progression).
+  * Returns per-question `isCorrect`, `correctOptionIndex`, and `explanation` immediately.
+  * When `passed === true` (`score >= passMark`) for an enrolled learner on a published lesson, automatically marks the parent lesson complete and recalculates course progress.
+* **Request Body**:
+```json
+{
+  "answers": [
+    { "questionId": "<questionId-1>", "selectedOptionIndex": 0 },
+    { "questionId": "<questionId-2>", "selectedOptionIndex": 2 }
+  ]
+}
+```
+* **Response (200 OK)**:
+```json
+{
+  "attemptId": "<attemptId>",
+  "quizId": "<quizId>",
+  "lessonId": "<lessonId>",
+  "score": 80,
+  "passMark": 70,
+  "passed": true,
+  "correctCount": 4,
+  "totalQuestions": 5,
+  "lessonMarkedComplete": true,
+  "courseProgressPercentage": 60,
+  "enrolmentStatus": "ACTIVE",
+  "attemptedAt": "2026-12-03T18:32:00.000Z",
+  "results": [
+    {
+      "questionId": "<questionId-1>",
+      "questionText": "Why should semantic color tokens be separated from raw hex values?",
+      "selectedOptionIndex": 0,
+      "correctOptionIndex": 0,
+      "isCorrect": true,
+      "explanation": "Semantic tokens decouple UI intent from raw theme values."
+    }
+  ]
+}
+```
+* **Errors**: `400 QUIZ_HAS_NO_QUESTIONS`, `403 ENROLMENT_REQUIRED`, `404 QUIZ_NOT_FOUND`
+
+### G. Get Quiz Attempt History (`SCRUM-61`)
+* **Method**: `GET`
+* **Routes**:
+  * `/api/v1/quizzes/:quizId/attempts` (canonical)
+  * `/api/v1/learner/quizzes/:quizId/attempts` (learner alias)
+* **Auth**: `Bearer <token>` (`Role: LEARNER | INSTRUCTOR | ADMIN`, requires enrolment, preview lesson, or course ownership/admin)
+* **Response (200 OK)**:
+```json
+{
+  "quizId": "<quizId>",
+  "lessonId": "<lessonId>",
+  "passMark": 70,
+  "attemptsCount": 2,
+  "bestScore": 80,
+  "hasPassed": true,
+  "latestAttempt": {
+    "id": "<attemptId-2>",
+    "score": 80,
+    "passed": true,
+    "xpAwarded": 0,
+    "attemptedAt": "2026-12-03T18:32:00.000Z"
+  },
+  "attempts": [
+    {
+      "id": "<attemptId-2>",
+      "score": 80,
+      "passed": true,
+      "xpAwarded": 0,
+      "attemptedAt": "2026-12-03T18:32:00.000Z"
+    }
+  ]
+}
+```

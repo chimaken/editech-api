@@ -73,6 +73,24 @@ describe('LearnerController', () => {
     ]),
     getEnrolmentByCourse: jest.fn(async () => mockEnrolmentResponse.enrolment),
     enrollInCourse: jest.fn(async () => mockEnrolmentResponse),
+    updateLessonProgress: jest.fn(async () => ({
+      lessonId: 'lesson-1',
+      watchTime: 540,
+      isCompleted: true,
+      courseProgressPercentage: 50,
+      enrolmentStatus: EnrolmentStatus.ACTIVE,
+    })),
+    markLessonCompleted: jest.fn(async () => ({
+      lessonId: 'lesson-1',
+      courseId: 'course-uuid-1',
+      isCompleted: true,
+      completedAt: new Date(),
+      completedLessons: 1,
+      totalLessons: 2,
+      courseProgress: 50,
+      courseProgressPercentage: 50,
+      enrolmentStatus: EnrolmentStatus.ACTIVE,
+    })),
     getLessonMaterials: jest.fn(async () => ({
       lessonId: 'lesson-1',
       materials: [
@@ -170,5 +188,30 @@ describe('LearnerController', () => {
     );
     expect(result.materials).toHaveLength(1);
     expect(result.materials[0]?.fileName).toBe('slides.pdf');
+  });
+
+  it('should update lesson watch-time progress heartbeat (SCRUM-63/64)', async () => {
+    const result = await controller.updateLessonProgress(
+      'lesson-1',
+      { watchTime: 540 },
+      mockUser,
+    );
+    expect(service.updateLessonProgress).toHaveBeenCalledWith(
+      mockUser.id,
+      'lesson-1',
+      540,
+    );
+    expect(result.isCompleted).toBe(true);
+    expect(result.courseProgressPercentage).toBe(50);
+  });
+
+  it('should mark a lesson complete (SCRUM-63/64)', async () => {
+    const result = await controller.completeLesson('lesson-1', mockUser);
+    expect(service.markLessonCompleted).toHaveBeenCalledWith(
+      mockUser.id,
+      'lesson-1',
+    );
+    expect(result.isCompleted).toBe(true);
+    expect(result.courseProgressPercentage).toBe(50);
   });
 });
