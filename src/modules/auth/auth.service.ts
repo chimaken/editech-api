@@ -58,9 +58,39 @@ export class AuthService {
     return { status: 'ok', module: 'auth' };
   }
 
-  private resolveSafeSignupRole(rawRole: unknown): Role {
-    // SECURITY: ADMIN role is strictly prohibited from self-signup or webhook assignment.
-    if (typeof rawRole === 'string' && rawRole.toUpperCase() === 'INSTRUCTOR') {
+  /**
+   * Resolve a role strictly from Clerk's trusted `public_metadata` / `publicMetadata`
+   * (editable only from the Clerk Dashboard or Backend API using CLERK_SECRET_KEY).
+   */
+  private resolveTrustedPublicRole(rawRole: unknown): Role | undefined {
+    if (typeof rawRole !== 'string') return undefined;
+    switch (rawRole.toUpperCase()) {
+      case 'ADMIN':
+        return Role.ADMIN;
+      case 'INSTRUCTOR':
+        return Role.INSTRUCTOR;
+      case 'LEARNER':
+        return Role.LEARNER;
+      default:
+        return undefined;
+    }
+  }
+
+  private resolveSafeSignupRole(
+    publicRole: unknown,
+    unsafeRole: unknown,
+  ): Role {
+    // Trusted Clerk publicMetadata (Dashboard/Backend-only) may assign any valid role, including ADMIN.
+    const trusted = this.resolveTrustedPublicRole(publicRole);
+    if (trusted) {
+      return trusted;
+    }
+
+    // SECURITY: Client-writable unsafeMetadata can NEVER self-assign ADMIN.
+    if (
+      typeof unsafeRole === 'string' &&
+      unsafeRole.toUpperCase() === 'INSTRUCTOR'
+    ) {
       return Role.INSTRUCTOR;
     }
     return Role.LEARNER;
@@ -291,7 +321,8 @@ export class AuthService {
         }
 
         const role = this.resolveSafeSignupRole(
-          data.public_metadata?.role || data.unsafe_metadata?.role,
+          data.public_metadata?.role,
+          data.unsafe_metadata?.role,
         );
 
         const created = await this.createUserWithReconciliation({
@@ -315,17 +346,11 @@ export class AuthService {
         const data = evt.data as ClerkWebhookUserData;
         const clerkId = data.id;
         const primaryEmail = data.email_addresses?.[0]?.email_address;
-        const updatedRawRole =
-          data.public_metadata?.role || data.unsafe_metadata?.role;
-        let updatedRole: Role | undefined;
-        if (typeof updatedRawRole === 'string') {
-          const upper = updatedRawRole.toUpperCase();
-          if (upper === 'INSTRUCTOR') {
-            updatedRole = Role.INSTRUCTOR;
-          } else if (upper === 'LEARNER') {
-            updatedRole = Role.LEARNER;
-          }
-        }
+        // Only sync role changes from trusted Clerk public_metadata (Dashboard/Backend-only).
+        // Client-writable unsafe_metadata is ignored on updates to prevent privilege escalation.
+        const updatedRole = this.resolveTrustedPublicRole(
+          data.public_metadata?.role,
+        );
 
         await this.prisma.user.updateMany({
           where: { clerkId },
@@ -537,8 +562,8 @@ export class AuthService {
     }
 
     const role = this.resolveSafeSignupRole(
-      (clerkUser.publicMetadata as Record<string, unknown> | undefined)?.role ||
-        (clerkUser.unsafeMetadata as Record<string, unknown> | undefined)?.role,
+      (clerkUser.publicMetadata as Record<string, unknown> | undefined)?.role,
+      (clerkUser.unsafeMetadata as Record<string, unknown> | undefined)?.role,
     );
 
     const newUser = await this.createUserWithReconciliation({
