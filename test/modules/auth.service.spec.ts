@@ -1,6 +1,7 @@
 import { jest } from '@jest/globals';
 import { ConflictException } from '@nestjs/common';
 import { Role, UserStatus } from '@prisma/client';
+import { Webhook } from 'svix';
 import { AuthService } from '../../src/modules/auth/auth.service.js';
 import type { PrismaService } from '../../src/modules/prisma/prisma.service.js';
 
@@ -10,12 +11,15 @@ describe('AuthService — UserStatus.DELETED & Lazy P2002 Reconciliation', () =>
   const mockUserFindUnique =
     jest.fn<(...args: unknown[]) => Promise<unknown>>();
   const mockUserUpdate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockUserUpdateMany =
+    jest.fn<(...args: unknown[]) => Promise<unknown>>();
   const mockUserCreate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
 
   const mockPrisma = {
     user: {
       findUnique: mockUserFindUnique,
       update: mockUserUpdate,
+      updateMany: mockUserUpdateMany,
       create: mockUserCreate,
     },
   };
@@ -214,5 +218,136 @@ describe('AuthService — UserStatus.DELETED & Lazy P2002 Reconciliation', () =>
     const me = await service.getMe('del-1');
     expect(me.profileStatus).toBe('DELETED');
     expect(me.status).toBe(UserStatus.DELETED);
+  });
+
+  it('syncs public_metadata.role = ADMIN to PostgreSQL on Clerk user.updated webhook', async () => {
+    const secret =
+      'whsec_' + Buffer.from('test-webhook-secret-key-1234').toString('base64');
+    const prevSecret = process.env.CLERK_WEBHOOK_SECRET;
+    process.env.CLERK_WEBHOOK_SECRET = secret;
+
+    try {
+      const payload = JSON.stringify({
+        type: 'user.updated',
+        data: {
+          id: 'user_promote_me',
+          email_addresses: [{ id: 'em_1', email_address: 'boss@createch.ng' }],
+          first_name: 'Tunde',
+          last_name: 'Bakare',
+          image_url: null,
+          public_metadata: { role: 'ADMIN' },
+          unsafe_metadata: { role: 'LEARNER' },
+        },
+      });
+      const wh = new Webhook(secret);
+      const msgId = 'msg_admin_promote_1';
+      const now = new Date();
+      const signature = wh.sign(msgId, now, payload);
+
+      mockUserUpdateMany.mockResolvedValueOnce({ count: 1 });
+
+      const result = await service.handleClerkWebhook(payload, {
+        'svix-id': msgId,
+        'svix-timestamp': String(Math.floor(now.getTime() / 1000)),
+        'svix-signature': signature,
+      });
+
+      expect(result).toEqual({ synced: true });
+      const callArg = mockUserUpdateMany.mock.calls[0]?.[0] as {
+        where: { clerkId: string };
+        data: { email: string; role: Role };
+      };
+      expect(callArg.where).toEqual({ clerkId: 'user_promote_me' });
+      expect(callArg.data.email).toBe('boss@createch.ng');
+      expect(callArg.data.role).toBe(Role.ADMIN);
+    } finally {
+      if (prevSecret === undefined) delete process.env.CLERK_WEBHOOK_SECRET;
+      else process.env.CLERK_WEBHOOK_SECRET = prevSecret;
+    }
+  });
+
+  it('ignores client-writable unsafe_metadata.role on Clerk user.updated webhook', async () => {
+    const secret =
+      'whsec_' + Buffer.from('test-webhook-secret-key-1234').toString('base64');
+    const prevSecret = process.env.CLERK_WEBHOOK_SECRET;
+    process.env.CLERK_WEBHOOK_SECRET = secret;
+
+    try {
+      const payload = JSON.stringify({
+        type: 'user.updated',
+        data: {
+          id: 'user_attacker',
+          email_addresses: [{ id: 'em_1', email_address: 'evil@test.com' }],
+          first_name: 'Eve',
+          last_name: 'Bad',
+          image_url: null,
+          public_metadata: {},
+          unsafe_metadata: { role: 'ADMIN' },
+        },
+      });
+      const wh = new Webhook(secret);
+      const msgId = 'msg_unsafe_attempt_1';
+      const now = new Date();
+      const signature = wh.sign(msgId, now, payload);
+
+      mockUserUpdateMany.mockResolvedValueOnce({ count: 1 });
+
+      await service.handleClerkWebhook(payload, {
+        'svix-id': msgId,
+        'svix-timestamp': String(Math.floor(now.getTime() / 1000)),
+        'svix-signature': signature,
+      });
+
+      const callArg = mockUserUpdateMany.mock.calls[0]?.[0] as {
+        data: Record<string, unknown>;
+      };
+      expect(callArg.data).not.toHaveProperty('role');
+    } finally {
+      if (prevSecret === undefined) delete process.env.CLERK_WEBHOOK_SECRET;
+      else process.env.CLERK_WEBHOOK_SECRET = prevSecret;
+    }
+  });
+
+  it('honors publicMetadata.role = ADMIN during provisionUser while blocking unsafeMetadata.role = ADMIN', async () => {
+    // 1. Trusted publicMetadata -> ADMIN
+    mockUserFindUnique.mockResolvedValueOnce(null);
+    mockClerkGetUser.mockResolvedValueOnce({
+      ...clerkUserPayload('user_clerk_admin', 'admin@createch.ng'),
+      publicMetadata: { role: 'ADMIN' },
+      unsafeMetadata: {},
+    });
+    mockUserCreate.mockResolvedValueOnce({
+      id: 'adm-1',
+      clerkId: 'user_clerk_admin',
+      email: 'admin@createch.ng',
+      role: Role.ADMIN,
+      status: UserStatus.ACTIVE,
+    });
+    mockClerkUpdateMetadata.mockResolvedValueOnce({});
+
+    const adminRes = await service.provisionUser('user_clerk_admin');
+    expect(adminRes.role).toBe(Role.ADMIN);
+
+    // 2. Untrusted unsafeMetadata -> downgraded to LEARNER
+    mockUserFindUnique.mockResolvedValueOnce(null);
+    mockClerkGetUser.mockResolvedValueOnce({
+      ...clerkUserPayload('user_fake_admin', 'fake@createch.ng'),
+      publicMetadata: {},
+      unsafeMetadata: { role: 'ADMIN' },
+    });
+    mockUserCreate.mockResolvedValueOnce({
+      id: 'lrn-1',
+      clerkId: 'user_fake_admin',
+      email: 'fake@createch.ng',
+      role: Role.LEARNER,
+      status: UserStatus.ACTIVE,
+    });
+    mockClerkUpdateMetadata.mockResolvedValueOnce({});
+
+    await service.provisionUser('user_fake_admin');
+    const secondCreateArg = mockUserCreate.mock.calls[1]?.[0] as {
+      data: { role: Role };
+    };
+    expect(secondCreateArg.data.role).toBe(Role.LEARNER);
   });
 });
