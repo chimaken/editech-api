@@ -1,10 +1,18 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import type { Job } from 'bullmq';
-import { QUEUE_NAMES, JOB_NAMES } from '../modules/queue/queue.constants.js';
+import {
+  BULLMQ_WORKER_OPTIONS,
+  JOB_NAMES,
+  QUEUE_NAMES,
+} from '../modules/queue/queue.constants.js';
 import { PrismaService } from '../modules/prisma/prisma.service.js';
 import { LearnerService } from '../modules/learner/learner.service.js';
 import { paystackClient } from '../common/clients/paystack.client.js';
+import {
+  handleBullWorkerError,
+  type WorkerErrorThrottleState,
+} from './worker-error.util.js';
 
 export interface PaymentWebhookJobPayload {
   provider: 'paystack' | 'stripe';
@@ -14,15 +22,30 @@ export interface PaymentWebhookJobPayload {
 }
 
 @Injectable()
-@Processor(QUEUE_NAMES.PAYMENTS)
+@Processor(QUEUE_NAMES.PAYMENTS, BULLMQ_WORKER_OPTIONS)
 export class PayoutProcessor extends WorkerHost {
   private readonly logger = new Logger(PayoutProcessor.name);
+  private readonly errorState: WorkerErrorThrottleState = {
+    lastLoggedAt: 0,
+    pausedForQuota: false,
+  };
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly learnerService: LearnerService,
   ) {
     super();
+  }
+
+  @OnWorkerEvent('error')
+  onWorkerError(err: Error) {
+    handleBullWorkerError(
+      this.logger,
+      QUEUE_NAMES.PAYMENTS,
+      err,
+      this.errorState,
+      this.worker,
+    );
   }
 
   async process(
@@ -51,7 +74,9 @@ export class PayoutProcessor extends WorkerHost {
         (typeof data.reference === 'string' ? data.reference : undefined);
 
       if (!reference) {
-        throw new Error('Paystack webhook is missing its transaction reference.');
+        throw new Error(
+          'Paystack webhook is missing its transaction reference.',
+        );
       }
 
       const transaction = await this.prisma.transaction.findUnique({

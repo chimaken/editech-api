@@ -26,3 +26,15 @@ export const JOB_NAMES = {
     GENERATE_PDF: 'generate-certificate-pdf',
   },
 } as const;
+
+/**
+ * Low-overhead BullMQ Worker options tailored for hosted Redis tiers (e.g. Upstash / Redis Cloud).
+ * Active jobs still execute immediately via blocking marker pops; these only reduce idle polling
+ * and stalled-check Lua (`evalsha`) frequency by ~90%.
+ */
+export const BULLMQ_WORKER_OPTIONS = {
+  drainDelay: 30,
+  stalledInterval: 300_000,
+  runRetryDelay: 60_000,
+  maxStalledCount: 2,
+} as const;
