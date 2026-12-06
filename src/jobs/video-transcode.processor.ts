@@ -4,12 +4,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { Injectable, Logger } from '@nestjs/common';
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { VideoProcessingStatus } from '@prisma/client';
 import type { Job } from 'bullmq';
-import { QUEUE_NAMES, JOB_NAMES } from '../modules/queue/queue.constants.js';
+import {
+  BULLMQ_WORKER_OPTIONS,
+  JOB_NAMES,
+  QUEUE_NAMES,
+} from '../modules/queue/queue.constants.js';
 import { PrismaService } from '../modules/prisma/prisma.service.js';
 import { S3Service } from '../modules/s3/s3.service.js';
+import {
+  handleBullWorkerError,
+  type WorkerErrorThrottleState,
+} from './worker-error.util.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -70,9 +78,13 @@ interface ProbeMetadata {
 }
 
 @Injectable()
-@Processor(QUEUE_NAMES.VIDEO)
+@Processor(QUEUE_NAMES.VIDEO, BULLMQ_WORKER_OPTIONS)
 export class VideoTranscodeProcessor extends WorkerHost {
   private readonly logger = new Logger(VideoTranscodeProcessor.name);
+  private readonly errorState: WorkerErrorThrottleState = {
+    lastLoggedAt: 0,
+    pausedForQuota: false,
+  };
   private readonly ffmpegBin = process.env.FFMPEG_PATH || 'ffmpeg';
   private readonly ffprobeBin = process.env.FFPROBE_PATH || 'ffprobe';
 
@@ -81,6 +93,17 @@ export class VideoTranscodeProcessor extends WorkerHost {
     private readonly s3Service: S3Service,
   ) {
     super();
+  }
+
+  @OnWorkerEvent('error')
+  onWorkerError(err: Error) {
+    handleBullWorkerError(
+      this.logger,
+      QUEUE_NAMES.VIDEO,
+      err,
+      this.errorState,
+      this.worker,
+    );
   }
 
   async process(
