@@ -32,48 +32,51 @@ export class PaymentsService {
     courseId: string;
     currency: 'NGN' | 'USD';
     email: string;
-    amount: number;
+    amount?: number;
   }) {
     this.logger.log(
       `Initiating checkout for user ${params.userId}, course ${params.courseId} in ${params.currency}`,
     );
 
+    if (params.currency !== 'NGN' && params.currency !== 'USD') {
+      throw new BadRequestException('Unsupported payment currency.');
+    }
+
+    const course = await this.prisma.course.findFirst({
+      where: {
+        id: params.courseId,
+        status: 'PUBLISHED',
+        deletedAt: null,
+      },
+      select: {
+        id: true,
+        title: true,
+        price: true,
+        isFree: true,
+        instructorId: true,
+        enrolments: {
+          where: { learnerId: params.userId },
+          select: { id: true },
+          take: 1,
+        },
+      },
+    });
+
+    if (!course) {
+      throw new NotFoundException('Published course not found.');
+    }
+
+    if (course.enrolments.length > 0) {
+      throw new ConflictException('You are already enrolled in this course.');
+    }
+
+    const coursePrice = Number(course.price);
+
+    if (course.isFree || coursePrice <= 0) {
+      throw new BadRequestException('This course does not require payment.');
+    }
+
     if (params.currency === 'NGN') {
-      const course = await this.prisma.course.findFirst({
-        where: {
-          id: params.courseId,
-          status: 'PUBLISHED',
-          deletedAt: null,
-        },
-        select: {
-          id: true,
-          price: true,
-          isFree: true,
-          instructorId: true,
-          enrolments: {
-            where: { learnerId: params.userId },
-            select: { id: true },
-            take: 1,
-          },
-        },
-      });
-
-      if (!course) {
-        throw new NotFoundException('Published course not found.');
-      }
-
-      if (course.enrolments.length > 0) {
-        throw new ConflictException('You are already enrolled in this course.');
-      }
-
-      const coursePrice = Number(course.price);
-
-      if (course.isFree || coursePrice <= 0) {
-        throw new BadRequestException(
-          'This course does not require payment.',
-        );
-      }
-
       const amountInKobo = Math.round(coursePrice * 100);
 
       if (!Number.isSafeInteger(amountInKobo) || amountInKobo <= 0) {
@@ -123,28 +126,58 @@ export class PaymentsService {
       }
     }
 
-    // Existing Stripe flow intentionally left unchanged.
+    // Stripe expects the amount in the smallest currency unit (USD cents).
+    const amountInCents = Math.round(coursePrice * 100);
+
+    if (!Number.isSafeInteger(amountInCents) || amountInCents <= 0) {
+      throw new BadRequestException('Invalid course price.');
+    }
+
+    const reference = `stripe_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+
+    await this.prisma.transaction.create({
+      data: {
+        learnerId: params.userId,
+        courseId: course.id,
+        instructorId: course.instructorId,
+        amount: course.price,
+        platformFee: 0,
+        instructorShare: course.price,
+        currency: 'USD',
+        paymentProvider: 'STRIPE',
+        providerRef: reference,
+        status: 'PENDING',
+      },
+    });
+
     try {
       const stripeRes = await stripeClient.createCheckoutSession({
-        amount: params.amount,
+        amount: amountInCents,
         currency: 'usd',
-        courseId: params.courseId,
+        courseId: course.id,
+        courseTitle: course.title,
+        learnerId: params.userId,
+        email: params.email,
+        reference,
       });
 
       return {
         provider: 'stripe',
         checkoutUrl: stripeRes.url,
+        reference,
+        sessionId: stripeRes.id,
       };
     } catch (err) {
-      this.logger.warn(
-        `Stripe stub fallback: ${err instanceof Error ? err.message : String(err)}`,
+      await this.prisma.transaction.update({
+        where: { providerRef: reference },
+        data: { status: 'FAILED' },
+      });
+
+      this.logger.error(
+        `Stripe initialization failed: ${err instanceof Error ? err.message : String(err)}`,
       );
 
-      return {
-        provider: 'stripe',
-        checkoutUrl: `https://checkout.stripe.com/pay/stub_${params.courseId}`,
-        mode: 'stub',
-      };
+      throw err;
     }
   }
 
@@ -172,8 +205,6 @@ export class PaymentsService {
         `Failed to enqueue payment webhook: ${err instanceof Error ? err.message : String(err)}`,
       );
 
-      // Do not acknowledge a webhook that was not queued.
-      // Paystack can retry when the endpoint returns an error.
       throw err;
     }
   }
