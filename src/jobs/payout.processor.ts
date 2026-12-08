@@ -9,6 +9,7 @@ import {
 import { PrismaService } from '../modules/prisma/prisma.service.js';
 import { LearnerService } from '../modules/learner/learner.service.js';
 import { paystackClient } from '../common/clients/paystack.client.js';
+import { stripeClient } from '../common/clients/stripe.client.js';
 import {
   handleBullWorkerError,
   type WorkerErrorThrottleState,
@@ -58,10 +59,8 @@ export class PayoutProcessor extends WorkerHost {
     if (job.name === JOB_NAMES.PAYMENTS.PROCESS_WEBHOOK) {
       const { provider, event, data } = job.data;
 
-      // Keep existing Stripe webhook handling unchanged.
       if (provider === 'stripe') {
-        this.logger.log(`Stripe webhook received: ${event}`);
-        return { processed: true, provider, event };
+        return this.processStripeWebhook(job.data);
       }
 
       if (event !== 'charge.success') {
@@ -91,7 +90,6 @@ export class PayoutProcessor extends WorkerHost {
         throw new Error(`Transaction ${reference} has no associated course.`);
       }
 
-      // Never trust the webhook payload alone. Verify directly with Paystack.
       const verified = await paystackClient.verifyTransaction(reference);
 
       if (
@@ -110,8 +108,6 @@ export class PayoutProcessor extends WorkerHost {
         data: { status: 'SUCCESS' },
       });
 
-      // The enrollment service is idempotent: existing enrollments are returned
-      // without incrementing course or instructor student counts again.
       await this.learnerService.enrollInCourse(
         transaction.learnerId,
         transaction.courseId,
@@ -134,5 +130,127 @@ export class PayoutProcessor extends WorkerHost {
     }
 
     return { unhandled: true };
+  }
+
+  private async processStripeWebhook(
+    payload: PaymentWebhookJobPayload,
+  ): Promise<unknown> {
+    const { event } = payload;
+
+    const supportedEvents = [
+      'checkout.session.completed',
+      'checkout.session.async_payment_succeeded',
+    ];
+
+    if (!supportedEvents.includes(event)) {
+      this.logger.log(`Ignoring Stripe event: ${event}`);
+      return { processed: true, ignored: true, event };
+    }
+
+    const sessionId =
+      payload.reference ??
+      (typeof payload.data.id === 'string' ? payload.data.id : undefined);
+
+    if (!sessionId) {
+      throw new Error('Stripe webhook is missing its Checkout Session ID.');
+    }
+
+    // Retrieve the session directly from Stripe instead of trusting the
+    // webhook's session data as proof of payment.
+    const session = await stripeClient.retrieveCheckoutSession(sessionId);
+
+    if (session.id !== sessionId) {
+      throw new Error(`Stripe Checkout Session ID mismatch: ${sessionId}`);
+    }
+
+    if (session.status !== 'complete' || session.payment_status !== 'paid') {
+      this.logger.log(`Stripe Checkout Session is not paid yet: ${sessionId}`);
+
+      return {
+        processed: true,
+        ignored: true,
+        reason: 'Payment is not complete and paid.',
+        sessionId,
+      };
+    }
+
+    const metadata = session.metadata;
+
+    const transactionReference = metadata?.transactionReference;
+    const learnerId = metadata?.learnerId;
+    const courseId = metadata?.courseId;
+
+    if (!transactionReference || !learnerId || !courseId) {
+      throw new Error(
+        `Stripe Checkout Session is missing required metadata: ${sessionId}`,
+      );
+    }
+
+    if (session.client_reference_id !== transactionReference) {
+      throw new Error(
+        `Stripe client reference does not match transaction metadata: ${sessionId}`,
+      );
+    }
+
+    const transaction = await this.prisma.transaction.findUnique({
+      where: { providerRef: transactionReference },
+    });
+
+    if (!transaction || transaction.paymentProvider !== 'STRIPE') {
+      throw new Error(`Stripe transaction not found: ${transactionReference}`);
+    }
+
+    if (
+      transaction.learnerId !== learnerId ||
+      transaction.courseId !== courseId ||
+      !transaction.courseId
+    ) {
+      throw new Error(
+        `Stripe transaction metadata does not match the database: ${transactionReference}`,
+      );
+    }
+
+    const expectedAmountInCents = Math.round(Number(transaction.amount) * 100);
+
+    if (
+      session.currency !== 'usd' ||
+      session.amount_total !== expectedAmountInCents
+    ) {
+      throw new Error(
+        `Stripe payment amount or currency does not match transaction: ${transactionReference}`,
+      );
+    }
+
+    if (transaction.status === 'FAILED') {
+      throw new Error(
+        `Stripe payment succeeded for a transaction already marked failed: ${transactionReference}`,
+      );
+    }
+
+    if (transaction.status !== 'SUCCESS') {
+      await this.prisma.transaction.update({
+        where: { providerRef: transactionReference },
+        data: { status: 'SUCCESS' },
+      });
+    }
+
+    // Safe to retry: the enrollment service handles existing enrollments.
+    await this.learnerService.enrollInCourse(
+      transaction.learnerId,
+      transaction.courseId,
+    );
+
+    this.logger.log(
+      `Stripe payment verified and learner enrolled: ${transactionReference}`,
+    );
+
+    return {
+      processed: true,
+      provider: 'stripe',
+      event,
+      reference: transactionReference,
+      sessionId,
+      completedAt: new Date().toISOString(),
+    };
   }
 }
