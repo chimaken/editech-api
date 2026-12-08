@@ -21,22 +21,13 @@ import { PaymentsService } from './payments.service.js';
 import { Public } from '../../common/decorators/public.decorator.js';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import type { AuthenticatedUser } from '../../common/decorators/current-user.decorator.js';
+import { stripeClient } from '../../common/clients/stripe.client.js';
 
 interface PaystackWebhookPayload {
   event?: string;
   data?: {
     reference?: string;
     [key: string]: unknown;
-  };
-}
-
-interface StripeWebhookPayload {
-  type?: string;
-  data?: {
-    object?: {
-      id?: string;
-      [key: string]: unknown;
-    };
   };
 }
 
@@ -66,7 +57,7 @@ export class PaymentsController {
     dto: {
       courseId: string;
       currency?: 'NGN' | 'USD';
-      amount: number;
+      amount?: number;
     },
   ) {
     return this.paymentsService.initiatePayment({
@@ -124,18 +115,60 @@ export class PaymentsController {
   @Post('webhook/stripe')
   @Public()
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Stripe payment webhook endpoint (queued ACK)' })
+  @ApiOperation({
+    summary: 'Stripe payment webhook endpoint (verified queued ACK)',
+  })
   @ApiResponse({ status: 200, description: 'Webhook received & queued' })
   async handleStripeWebhook(
     @Req() req: Request,
     @Headers('stripe-signature') signature?: string,
   ) {
-    const body = (req.body ?? {}) as StripeWebhookPayload;
+    if (!signature) {
+      throw new BadRequestException('MISSING_STRIPE_SIGNATURE');
+    }
+
+    if (!req.rawBody) {
+      throw new BadRequestException('STRIPE_WEBHOOK_RAW_BODY_UNAVAILABLE');
+    }
+
+    let stripeEvent: ReturnType<typeof stripeClient.constructWebhookEvent>;
+
+    try {
+      stripeEvent = stripeClient.constructWebhookEvent(req.rawBody, signature);
+    } catch {
+      throw new BadRequestException('INVALID_STRIPE_SIGNATURE');
+    }
+
+    const supportedEvents = [
+      'checkout.session.completed',
+      'checkout.session.async_payment_succeeded',
+    ];
+
+    if (!supportedEvents.includes(stripeEvent.type)) {
+      return {
+        received: true,
+        queued: false,
+        ignored: true,
+        event: stripeEvent.type,
+      };
+    }
+
+    const session = stripeEvent.data.object as unknown as Record<
+      string,
+      unknown
+    >;
+
+    const sessionId = typeof session.id === 'string' ? session.id : undefined;
+
+    if (!sessionId) {
+      throw new BadRequestException('STRIPE_CHECKOUT_SESSION_ID_MISSING');
+    }
+
     return this.paymentsService.queueWebhook({
       provider: 'stripe',
-      event: body.type || 'checkout.session.completed',
-      data: body.data?.object || {},
-      reference: body.data?.object?.id || signature,
+      event: stripeEvent.type,
+      data: session,
+      reference: sessionId,
     });
   }
 }
