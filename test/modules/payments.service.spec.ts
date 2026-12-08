@@ -9,6 +9,7 @@ import { PaymentsService } from '../../src/modules/payments/payments.service.js'
 import type { PrismaService } from '../../src/modules/prisma/prisma.service.js';
 import type { PaymentWebhookJobPayload } from '../../src/jobs/payout.processor.js';
 import { paystackClient } from '../../src/common/clients/paystack.client.js';
+import { stripeClient } from '../../src/common/clients/stripe.client.js';
 import { JOB_NAMES } from '../../src/modules/queue/queue.constants.js';
 
 describe('PaymentsService — Paystack NGN Checkout & Webhook Queue', () => {
@@ -218,5 +219,134 @@ describe('PaymentsService — Paystack NGN Checkout & Webhook Queue', () => {
 
     mockQueueAdd.mockRejectedValueOnce(new Error('Redis down'));
     await expect(service.queueWebhook(payload)).rejects.toThrow('Redis down');
+  });
+});
+
+describe('PaymentsService — Stripe USD Checkout', () => {
+  let service: PaymentsService;
+
+  const mockQueueAdd = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockCourseFindFirst =
+    jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockTxCreate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockTxUpdate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    service = new PaymentsService(
+      { add: mockQueueAdd } as unknown as Queue<PaymentWebhookJobPayload>,
+      {
+        course: { findFirst: mockCourseFindFirst },
+        transaction: {
+          create: mockTxCreate,
+          update: mockTxUpdate,
+        },
+      } as unknown as PrismaService,
+    );
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('creates a PENDING Stripe transaction and uses the database course price in cents', async () => {
+    mockCourseFindFirst.mockResolvedValueOnce({
+      id: 'course-1',
+      title: 'React Fundamentals',
+      price: 250,
+      isFree: false,
+      instructorId: 'inst-1',
+      enrolments: [],
+    });
+    mockTxCreate.mockResolvedValueOnce({ id: 'tx-1' });
+
+    const checkoutSpy = jest
+      .spyOn(stripeClient, 'createCheckoutSession')
+      .mockResolvedValueOnce({
+        id: 'cs_test_123',
+        url: 'https://checkout.stripe.com/c/pay/cs_test_123',
+      });
+
+    const result = await service.initiatePayment({
+      userId: 'learner-1',
+      courseId: 'course-1',
+      currency: 'USD',
+      email: 'ada@editech.com',
+      amount: 1,
+    });
+
+    expect(result).toMatchObject({
+      provider: 'stripe',
+      checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_test_123',
+      sessionId: 'cs_test_123',
+    });
+
+    const createdTx = mockTxCreate.mock.calls[0]?.[0] as {
+      data: {
+        learnerId: string;
+        courseId: string;
+        amount: number;
+        currency: string;
+        paymentProvider: string;
+        providerRef: string;
+        status: string;
+      };
+    };
+
+    expect(createdTx.data).toMatchObject({
+      learnerId: 'learner-1',
+      courseId: 'course-1',
+      amount: 250,
+      currency: 'USD',
+      paymentProvider: 'STRIPE',
+      status: 'PENDING',
+    });
+    expect(createdTx.data.providerRef).toMatch(/^stripe_/);
+
+    expect(checkoutSpy).toHaveBeenCalledWith({
+      amount: 25000,
+      currency: 'usd',
+      courseId: 'course-1',
+      courseTitle: 'React Fundamentals',
+      learnerId: 'learner-1',
+      email: 'ada@editech.com',
+      reference: createdTx.data.providerRef,
+    });
+  });
+
+  it('marks the pending Stripe transaction FAILED when Checkout Session creation fails', async () => {
+    mockCourseFindFirst.mockResolvedValueOnce({
+      id: 'course-1',
+      title: 'React Fundamentals',
+      price: 250,
+      isFree: false,
+      instructorId: 'inst-1',
+      enrolments: [],
+    });
+    mockTxCreate.mockResolvedValueOnce({ id: 'tx-1' });
+    mockTxUpdate.mockResolvedValueOnce({ id: 'tx-1', status: 'FAILED' });
+
+    jest
+      .spyOn(stripeClient, 'createCheckoutSession')
+      .mockRejectedValueOnce(new Error('Stripe API unavailable'));
+
+    await expect(
+      service.initiatePayment({
+        userId: 'learner-1',
+        courseId: 'course-1',
+        currency: 'USD',
+        email: 'ada@editech.com',
+      }),
+    ).rejects.toThrow('Stripe API unavailable');
+
+    const createdTx = mockTxCreate.mock.calls[0]?.[0] as {
+      data: { providerRef: string };
+    };
+
+    expect(mockTxUpdate).toHaveBeenCalledWith({
+      where: { providerRef: createdTx.data.providerRef },
+      data: { status: 'FAILED' },
+    });
   });
 });
