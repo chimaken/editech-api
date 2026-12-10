@@ -446,8 +446,43 @@ export class PayoutProcessor extends WorkerHost {
     }
 
     if (transaction.status === 'FAILED') {
-      throw new Error(
-        `Stripe payment succeeded for a transaction already marked failed: ${transactionReference}`,
+      // #23 Option B (paid session wins) with Option A as the safety net:
+      // the session was just re-verified directly with Stripe above
+      // (status=complete, payment_status=paid, amount/currency/metadata
+      // all matched), so a learner who paid as the session expired/expiry
+      // raced us must recover FAILED -> SUCCESS instead of being rejected.
+      // Throwing here would only burn BullMQ retries against a state that
+      // never changes on its own. Any verification doubt falls through to
+      // the structured alert + ignored return (no retry, manual reconcile).
+      const verifiedPaid =
+        session.status === 'complete' && session.payment_status === 'paid';
+      if (!verifiedPaid) {
+        this.logger.error(
+          {
+            transactionReference,
+            sessionId,
+            transactionStatus: transaction.status,
+            sessionStatus: session.status,
+            paymentStatus: session.payment_status,
+          },
+          'Stripe payment succeeded for a FAILED transaction but re-verification did not confirm paid; ignoring for manual reconciliation',
+        );
+        return {
+          processed: true,
+          ignored: true,
+          reason: 'Transaction already marked failed',
+          reference: transactionReference,
+          sessionId,
+        };
+      }
+      this.logger.warn(
+        {
+          transactionReference,
+          sessionId,
+          learnerId,
+          courseId,
+        },
+        'Recovering FAILED transaction: Stripe confirms paid session; FAILED -> SUCCESS (late webhook after expiry/failure race)',
       );
     }
 

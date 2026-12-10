@@ -470,6 +470,46 @@ describe('PayoutProcessor — Stripe Payment Verification & Enrolment', () => {
     expect(mockEnrollInCourse).not.toHaveBeenCalled();
   });
 
+  it('recovers a FAILED transaction when Stripe re-verification confirms paid (#23 Option B)', async () => {
+    jest.spyOn(stripeClient, 'retrieveCheckoutSession').mockResolvedValueOnce(
+      makeSession(),
+    );
+
+    mockTxFindUnique.mockResolvedValueOnce({
+      id: 'tx-1',
+      learnerId: 'learner-1',
+      courseId: 'course-1',
+      amount: 250,
+      paymentProvider: 'STRIPE',
+      providerRef: 'stripe_ref_123',
+      status: 'FAILED',
+    });
+
+    mockTxUpdate.mockResolvedValueOnce({ id: 'tx-1', status: 'SUCCESS' });
+    mockEnrollInCourse.mockResolvedValueOnce({ message: 'Enrolled' });
+
+    const result = await processor.process(
+      makeJob({
+        provider: 'stripe',
+        event: 'checkout.session.completed',
+        data: { id: 'cs_test_123' },
+        reference: 'cs_test_123',
+      }),
+    );
+
+    // No throw (BullMQ must not burn retries), FAILED -> SUCCESS, enrolled.
+    expect(mockTxUpdate).toHaveBeenCalledWith({
+      where: { providerRef: 'stripe_ref_123' },
+      data: { status: 'SUCCESS' },
+    });
+    expect(mockEnrollInCourse).toHaveBeenCalledWith('learner-1', 'course-1');
+    expect(result).toMatchObject({
+      processed: true,
+      provider: 'stripe',
+      reference: 'stripe_ref_123',
+    });
+  });
+
   it('rejects a Stripe session whose amount does not match the transaction', async () => {
     jest.spyOn(stripeClient, 'retrieveCheckoutSession').mockResolvedValueOnce(
       makeSession({

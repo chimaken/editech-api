@@ -1,6 +1,15 @@
 // Prisma Schema for Createch Digital Solutions
 // AI-Powered Learning Marketplace
 // Phase 13 + Sprint 4: Database Design (23 Tables across 7 Domains)
+//
+// DECISION (#23, learnerId alignment): `learnerId` on Transaction/Enrolment
+// (and every other learner-scoped model) references `User.id` — NOT
+// `LearnerProfile.id` — by design and uniformly across the schema (14
+// relations). It stays that way: migrating only Transaction/Enrolment would
+// split learner identity across two keys for the same person, and a full
+// migration is a separate, larger project. `LearnerProfile` (1:1 with User,
+// unique userId) is profile data, not identity. New code must treat
+// `learnerId` as the User id, matching `LearnerService.enrollInCourse`.
 
 generator client {
   provider = "prisma-client-js"
