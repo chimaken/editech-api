@@ -84,6 +84,8 @@ describe('PaymentsService — Paystack NGN Checkout & Webhook Queue', () => {
         courseId: string;
         instructorId: string;
         amount: number;
+        platformFee: number;
+        instructorShare: number;
         currency: string;
         paymentProvider: string;
         providerRef: string;
@@ -93,6 +95,8 @@ describe('PaymentsService — Paystack NGN Checkout & Webhook Queue', () => {
     expect(createdTx.data.learnerId).toBe('learner-1');
     expect(createdTx.data.courseId).toBe('course-1');
     expect(createdTx.data.amount).toBe(25000);
+    expect(createdTx.data.instructorShare).toBe(17500);
+    expect(createdTx.data.platformFee).toBe(7500);
     expect(createdTx.data.currency).toBe('NGN');
     expect(createdTx.data.paymentProvider).toBe('PAYSTACK');
     expect(createdTx.data.status).toBe('PENDING');

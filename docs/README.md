@@ -12,6 +12,7 @@ This directory contains lower-level technical specifications, architectural deci
 | [02. AI Architecture & Provider Strategy](./architecture/02-ai-system-architecture.md) | Vercel AI SDK integration, Google Gemini free development setup, Dual-Scope Aria Coach, paywall security guardrails, and AI Course Builder workflows. | `AiModule`, `QueueModule`, `CoachView`, `AskAria` |
 | [03. Curriculum, Quizzes & Progress API Contracts](./contracts/api-contracts-curriculum.md) | Concrete REST endpoint signatures, request payloads, response schemas, and error codes for instructor authoring, Cloudflare R2 media, AI quizzes, learner quiz grading/retries, and lesson progress/completion. | `CoursesModule`, `LearnerModule`, `QuizzesModule`, React Query hooks |
 | [04. Admin Portal & Platform Analytics API Contracts](./contracts/api-contracts-admin.md) | Admin-only REST endpoints for platform overview KPIs, course review queue (approve/reject/unpublish/feature), user suspension & instructor verification, and date-range platform analytics. | `AdminModule`, `AdminOverview`, `CourseReview`, `UserManagement`, `PlatformAnalytics` |
+| [05. Payments & Instructor Payouts API Contracts](./contracts/api-contracts-payouts.md) | 70/30 revenue split, Paystack bank account verification & Transfer Recipients, instructor withdrawal requests, admin payout approval queue, and BullMQ/webhook settlement lifecycle. | `PaymentsModule`, `InstructorModule`, `AdminModule`, `PayoutProcessor`, `WithdrawPage` |
 
 ---
 
