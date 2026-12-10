@@ -1,31 +1,37 @@
 import { jest } from '@jest/globals';
 import type { Job } from 'bullmq';
+import { PayoutStatus } from '@prisma/client';
 import {
   PayoutProcessor,
-  type PaymentWebhookJobPayload,
+  type PaymentQueueJobPayload,
 } from '../../src/jobs/payout.processor.js';
 import type { PrismaService } from '../../src/modules/prisma/prisma.service.js';
 import type { LearnerService } from '../../src/modules/learner/learner.service.js';
 import { paystackClient } from '../../src/common/clients/paystack.client.js';
 import { JOB_NAMES } from '../../src/modules/queue/queue.constants.js';
 
-describe('PayoutProcessor — Paystack Webhook Verification & Enrolment', () => {
+describe('PayoutProcessor — Paystack Checkout Webhooks & Instructor Transfers', () => {
   let processor: PayoutProcessor;
 
   const mockTxFindUnique = jest.fn<(...args: unknown[]) => Promise<unknown>>();
   const mockTxUpdate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockPayoutFindUnique =
+    jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockPayoutFindFirst =
+    jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockPayoutUpdate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
   const mockEnrollInCourse =
     jest.fn<(...args: unknown[]) => Promise<unknown>>();
 
   const makeJob = (
     name: string,
-    data: PaymentWebhookJobPayload,
-  ): Job<PaymentWebhookJobPayload, unknown, string> =>
+    data: PaymentQueueJobPayload,
+  ): Job<PaymentQueueJobPayload, unknown, string> =>
     ({
       id: 'job-1',
       name,
       data,
-    }) as unknown as Job<PaymentWebhookJobPayload, unknown, string>;
+    }) as unknown as Job<PaymentQueueJobPayload, unknown, string>;
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -34,6 +40,11 @@ describe('PayoutProcessor — Paystack Webhook Verification & Enrolment', () => 
       transaction: {
         findUnique: mockTxFindUnique,
         update: mockTxUpdate,
+      },
+      payout: {
+        findUnique: mockPayoutFindUnique,
+        findFirst: mockPayoutFindFirst,
+        update: mockPayoutUpdate,
       },
     } as unknown as PrismaService;
 
@@ -108,7 +119,7 @@ describe('PayoutProcessor — Paystack Webhook Verification & Enrolment', () => 
     jest.spyOn(paystackClient, 'verifyTransaction').mockResolvedValueOnce({
       status: 'success',
       reference: 'cd_ref_123',
-      amount: 100000, // 1,000 NGN instead of 25,000 NGN
+      amount: 100000,
       currency: 'NGN',
     });
 
@@ -151,7 +162,7 @@ describe('PayoutProcessor — Paystack Webhook Verification & Enrolment', () => 
     ).rejects.toThrow('Paystack transaction not found');
   });
 
-  it('ignores non-charge.success Paystack events without querying Paystack or DB', async () => {
+  it('ignores non-charge/non-transfer Paystack events without querying Paystack or DB', async () => {
     const verifySpy = jest.spyOn(paystackClient, 'verifyTransaction');
 
     const res = await processor.process(
@@ -170,5 +181,160 @@ describe('PayoutProcessor — Paystack Webhook Verification & Enrolment', () => 
     });
     expect(mockTxFindUnique).not.toHaveBeenCalled();
     expect(verifySpy).not.toHaveBeenCalled();
+  });
+
+  it('dispatches a Paystack transfer in kobo on PROCESS_PAYOUT and saves transfer_code', async () => {
+    mockPayoutFindUnique.mockResolvedValueOnce({
+      id: 'payout-1',
+      amount: 50000,
+      status: PayoutStatus.PROCESSING,
+      paystackTransferCode: null,
+      instructor: { id: 'inst-1', paystackRecipientCode: 'RCP_abc123' },
+    });
+
+    const transferSpy = jest
+      .spyOn(paystackClient, 'initiateTransfer')
+      .mockResolvedValueOnce({
+        transfer_code: 'TRF_999',
+        reference: 'payout_payout-1',
+        amount: 5000000,
+        currency: 'NGN',
+        status: 'pending',
+      });
+    mockPayoutUpdate.mockResolvedValueOnce({});
+
+    const res = await processor.process(
+      makeJob(JOB_NAMES.PAYMENTS.PROCESS_PAYOUT, { payoutId: 'payout-1' }),
+    );
+
+    expect(transferSpy).toHaveBeenCalledWith({
+      amount: 5000000,
+      recipient: 'RCP_abc123',
+      reference: 'payout_payout-1',
+      reason: 'Createch instructor payout',
+    });
+    expect(mockPayoutUpdate).toHaveBeenCalledWith({
+      where: { id: 'payout-1' },
+      data: { paystackTransferCode: 'TRF_999' },
+    });
+    expect(res).toEqual({
+      processed: true,
+      payoutId: 'payout-1',
+      transferCode: 'TRF_999',
+      status: PayoutStatus.PROCESSING,
+    });
+  });
+
+  it('skips duplicate PROCESS_PAYOUT jobs when transfer_code already exists and marks FAILED on Paystack rejection', async () => {
+    mockPayoutFindUnique.mockResolvedValueOnce({
+      id: 'payout-dup',
+      amount: 50000,
+      status: PayoutStatus.PROCESSING,
+      paystackTransferCode: 'TRF_existing',
+      instructor: { id: 'inst-1', paystackRecipientCode: 'RCP_abc123' },
+    });
+    const transferSpy = jest.spyOn(paystackClient, 'initiateTransfer');
+
+    const skipped = await processor.process(
+      makeJob(JOB_NAMES.PAYMENTS.PROCESS_PAYOUT, { payoutId: 'payout-dup' }),
+    );
+    expect(skipped).toMatchObject({ skipped: true, payoutId: 'payout-dup' });
+    expect(transferSpy).not.toHaveBeenCalled();
+
+    // Rejection flips status to FAILED to release reserved balance
+    mockPayoutFindUnique.mockResolvedValueOnce({
+      id: 'payout-fail',
+      amount: 50000,
+      status: PayoutStatus.PROCESSING,
+      paystackTransferCode: null,
+      instructor: { id: 'inst-1', paystackRecipientCode: 'RCP_abc123' },
+    });
+    transferSpy.mockRejectedValueOnce(
+      new Error('Insufficient Paystack balance'),
+    );
+    mockPayoutUpdate.mockResolvedValueOnce({});
+
+    const failed = await processor.process(
+      makeJob(JOB_NAMES.PAYMENTS.PROCESS_PAYOUT, { payoutId: 'payout-fail' }),
+    );
+    expect(failed).toMatchObject({
+      failed: true,
+      payoutId: 'payout-fail',
+      status: PayoutStatus.FAILED,
+    });
+    expect(mockPayoutUpdate).toHaveBeenCalledWith({
+      where: { id: 'payout-fail' },
+      data: { status: PayoutStatus.FAILED },
+    });
+  });
+
+  it('settles transfer.success to PAID and transfer.failed to FAILED after Paystack verification', async () => {
+    mockPayoutFindUnique.mockResolvedValueOnce({
+      id: 'payout-1',
+      amount: 50000,
+      status: PayoutStatus.PROCESSING,
+      paystackTransferCode: 'TRF_999',
+      paidAt: null,
+    });
+    jest.spyOn(paystackClient, 'verifyTransfer').mockResolvedValueOnce({
+      status: 'success',
+      reference: 'payout_payout-1',
+      transfer_code: 'TRF_999',
+      amount: 5000000,
+      currency: 'NGN',
+    });
+    mockPayoutUpdate.mockResolvedValueOnce({});
+
+    const paidRes = await processor.process(
+      makeJob(JOB_NAMES.PAYMENTS.PROCESS_WEBHOOK, {
+        provider: 'paystack',
+        event: 'transfer.success',
+        data: { reference: 'payout_payout-1', transfer_code: 'TRF_999' },
+        reference: 'payout_payout-1',
+      }),
+    );
+
+    expect(paidRes).toMatchObject({
+      processed: true,
+      payoutId: 'payout-1',
+      status: PayoutStatus.PAID,
+    });
+    const paidUpdate = mockPayoutUpdate.mock.calls[0]?.[0] as {
+      data: { status: PayoutStatus; paidAt: Date };
+    };
+    expect(paidUpdate.data.status).toBe(PayoutStatus.PAID);
+    expect(paidUpdate.data.paidAt).toBeInstanceOf(Date);
+
+    // transfer.failed releases funds
+    mockPayoutFindUnique.mockResolvedValueOnce({
+      id: 'payout-2',
+      amount: 20000,
+      status: PayoutStatus.PROCESSING,
+      paystackTransferCode: 'TRF_888',
+      paidAt: null,
+    });
+    jest.spyOn(paystackClient, 'verifyTransfer').mockResolvedValueOnce({
+      status: 'failed',
+      reference: 'payout_payout-2',
+      transfer_code: 'TRF_888',
+      amount: 2000000,
+      currency: 'NGN',
+    });
+    mockPayoutUpdate.mockResolvedValueOnce({});
+
+    const failedRes = await processor.process(
+      makeJob(JOB_NAMES.PAYMENTS.PROCESS_WEBHOOK, {
+        provider: 'paystack',
+        event: 'transfer.failed',
+        data: { reference: 'payout_payout-2', transfer_code: 'TRF_888' },
+        reference: 'payout_payout-2',
+      }),
+    );
+
+    expect(failedRes).toMatchObject({
+      processed: true,
+      payoutId: 'payout-2',
+      status: PayoutStatus.FAILED,
+    });
   });
 });

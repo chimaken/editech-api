@@ -13,6 +13,9 @@ import { stripeClient } from '../../common/clients/stripe.client.js';
 import type { PaymentWebhookJobPayload } from '../../jobs/payout.processor.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 
+export const INSTRUCTOR_SHARE_RATE = 0.7;
+export const PLATFORM_FEE_RATE = 0.3;
+
 @Injectable()
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
@@ -69,9 +72,7 @@ export class PaymentsService {
       const coursePrice = Number(course.price);
 
       if (course.isFree || coursePrice <= 0) {
-        throw new BadRequestException(
-          'This course does not require payment.',
-        );
+        throw new BadRequestException('This course does not require payment.');
       }
 
       const amountInKobo = Math.round(coursePrice * 100);
@@ -81,6 +82,10 @@ export class PaymentsService {
       }
 
       const reference = `cd_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+      const instructorShare = Number(
+        (coursePrice * INSTRUCTOR_SHARE_RATE).toFixed(2),
+      );
+      const platformFee = Number((coursePrice - instructorShare).toFixed(2));
 
       await this.prisma.transaction.create({
         data: {
@@ -88,8 +93,8 @@ export class PaymentsService {
           courseId: course.id,
           instructorId: course.instructorId,
           amount: course.price,
-          platformFee: 0,
-          instructorShare: course.price,
+          platformFee,
+          instructorShare,
           currency: 'NGN',
           paymentProvider: 'PAYSTACK',
           providerRef: reference,

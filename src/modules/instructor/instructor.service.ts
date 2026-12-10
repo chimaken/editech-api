@@ -553,6 +553,7 @@ export class InstructorService {
         availableBalance,
         totalPaidOut: Number(totalPaidOut.toFixed(2)),
         pendingPayouts: Number(pendingPayouts.toFixed(2)),
+        hasLinkedBankAccount: Boolean(instructor.paystackRecipientCode),
       },
       items: payouts.map((p) => ({
         id: p.id,
