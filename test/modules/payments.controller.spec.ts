@@ -6,6 +6,7 @@ import { BadRequestException } from '@nestjs/common';
 import { Role, UserStatus } from '@prisma/client';
 import { PaymentsController } from '../../src/modules/payments/payments.controller.js';
 import { PaymentsService } from '../../src/modules/payments/payments.service.js';
+import { stripeClient } from '../../src/common/clients/stripe.client.js';
 import type { AuthenticatedUser } from '../../src/common/decorators/current-user.decorator.js';
 
 describe('PaymentsController', () => {
@@ -144,6 +145,148 @@ describe('PaymentsController', () => {
     await expect(
       controller.handlePaystackWebhook(req, 'b'.repeat(128)),
     ).rejects.toThrow(BadRequestException);
+    expect(mockQueueWebhook).not.toHaveBeenCalled();
+  });
+});
+
+describe('PaymentsController — Stripe Webhook Verification', () => {
+  let controller: PaymentsController;
+
+  const mockInitiatePayment =
+    jest.fn<(...args: unknown[]) => Promise<unknown>>();
+  const mockQueueWebhook = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+
+  beforeEach(async () => {
+    jest.clearAllMocks();
+
+    const module: TestingModule = await Test.createTestingModule({
+      controllers: [PaymentsController],
+      providers: [
+        {
+          provide: PaymentsService,
+          useValue: {
+            getHealth: () => ({ status: 'ok', module: 'payments' }),
+            initiatePayment: mockInitiatePayment,
+            queueWebhook: mockQueueWebhook,
+          },
+        },
+      ],
+    }).compile();
+
+    controller = module.get<PaymentsController>(PaymentsController);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('rejects a Stripe webhook when the signature is missing', async () => {
+    const req = {
+      rawBody: Buffer.from('{}'),
+      body: {},
+    } as unknown as Request;
+
+    await expect(
+      controller.handleStripeWebhook(req, undefined),
+    ).rejects.toThrow('MISSING_STRIPE_SIGNATURE');
+
+    expect(mockQueueWebhook).not.toHaveBeenCalled();
+  });
+
+  it('rejects a Stripe webhook when the raw request body is unavailable', async () => {
+    const req = {
+      body: {},
+    } as unknown as Request;
+
+    await expect(
+      controller.handleStripeWebhook(req, 't=123,v1=signature'),
+    ).rejects.toThrow('STRIPE_WEBHOOK_RAW_BODY_UNAVAILABLE');
+
+    expect(mockQueueWebhook).not.toHaveBeenCalled();
+  });
+
+  it('rejects an invalid Stripe signature without queuing the event', async () => {
+    const verifySpy = jest
+      .spyOn(stripeClient, 'constructWebhookEvent')
+      .mockImplementation(() => {
+        throw new Error('Invalid signature');
+      });
+
+    const req = {
+      rawBody: Buffer.from('{}'),
+      body: {},
+    } as unknown as Request;
+
+    await expect(
+      controller.handleStripeWebhook(req, 'invalid-signature'),
+    ).rejects.toThrow('INVALID_STRIPE_SIGNATURE');
+
+    expect(verifySpy).toHaveBeenCalledWith(req.rawBody, 'invalid-signature');
+    expect(mockQueueWebhook).not.toHaveBeenCalled();
+  });
+
+  it('queues a verified Checkout Session completion event', async () => {
+    const session = { id: 'cs_test_123' };
+
+    jest.spyOn(stripeClient, 'constructWebhookEvent').mockReturnValue({
+      id: 'evt_test_123',
+      object: 'event',
+      api_version: null,
+      created: 0,
+      data: { object: session },
+      livemode: false,
+      pending_webhooks: 1,
+      request: { id: null, idempotency_key: null },
+      type: 'checkout.session.completed',
+    } as unknown as ReturnType<typeof stripeClient.constructWebhookEvent>);
+
+    mockQueueWebhook.mockResolvedValueOnce({
+      received: true,
+      queued: true,
+    });
+
+    const req = {
+      rawBody: Buffer.from('{}'),
+      body: {},
+    } as unknown as Request;
+
+    const result = await controller.handleStripeWebhook(req, 'valid-signature');
+
+    expect(result).toEqual({ received: true, queued: true });
+    expect(mockQueueWebhook).toHaveBeenCalledWith({
+      provider: 'stripe',
+      event: 'checkout.session.completed',
+      data: session,
+      reference: 'cs_test_123',
+    });
+  });
+
+  it('ignores verified Stripe events unrelated to Checkout completion', async () => {
+    jest.spyOn(stripeClient, 'constructWebhookEvent').mockReturnValue({
+      id: 'evt_test_456',
+      object: 'event',
+      api_version: null,
+      created: 0,
+      data: { object: {} },
+      livemode: false,
+      pending_webhooks: 1,
+      request: { id: null, idempotency_key: null },
+      type: 'customer.created',
+    } as unknown as ReturnType<typeof stripeClient.constructWebhookEvent>);
+
+    const req = {
+      rawBody: Buffer.from('{}'),
+      body: {},
+    } as unknown as Request;
+
+    const result = await controller.handleStripeWebhook(req, 'valid-signature');
+
+    expect(result).toEqual({
+      received: true,
+      queued: false,
+      ignored: true,
+      event: 'customer.created',
+    });
     expect(mockQueueWebhook).not.toHaveBeenCalled();
   });
 });
