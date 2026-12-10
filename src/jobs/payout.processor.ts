@@ -91,7 +91,7 @@ export class PayoutProcessor extends WorkerHost {
     
     if (provider === 'stripe') {
       this.logger.log(`Stripe webhook received: ${event}`);
-      return this.processStripeWebhook(job.data);
+      return this.processStripeWebhook(payload);
     }
       
     if (

@@ -4,6 +4,7 @@ import { PayoutStatus } from '@prisma/client';
 import {
   PayoutProcessor,
   type PaymentQueueJobPayload,
+  type PaymentWebhookJobPayload,
 } from '../../src/jobs/payout.processor.js';
 import type { PrismaService } from '../../src/modules/prisma/prisma.service.js';
 import type { LearnerService } from '../../src/modules/learner/learner.service.js';
